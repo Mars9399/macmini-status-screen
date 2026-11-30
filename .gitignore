@@ -1,0 +1,5 @@
+.DS_Store
+.venv/
+build/
+gpu/raw/
+screen-preview/_desktop.png

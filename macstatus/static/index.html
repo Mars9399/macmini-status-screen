@@ -1,0 +1,96 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Mac mini 状态副屏</title>
+  <link rel="stylesheet" href="/app.css">
+</head>
+<body>
+  <div class="app">
+    <aside>
+      <div class="brand">Mac mini</div>
+      <div class="sub">状态副屏</div>
+      <nav>
+        <button class="active" type="button">概览</button>
+      </nav>
+    </aside>
+    <main>
+      <header class="top">
+        <div>
+          <h1 id="host">—</h1>
+          <p id="model" class="muted"></p>
+        </div>
+        <div class="uptime" id="uptime">—</div>
+      </header>
+
+      <section class="layout">
+        <div class="screen-card">
+          <div class="screen" id="screen">
+            <div class="bar">
+              <span id="s-host">主机</span>
+              <span id="s-up">00:00</span>
+            </div>
+            <div class="rings">
+              <div class="ring" id="r-cpu"><b>0%</b><small>CPU</small></div>
+              <div class="ring" id="r-mem"><b>0%</b><small>内存</small></div>
+              <div class="ring" id="r-disk"><b>0%</b><small>磁盘</small></div>
+            </div>
+            <div class="foot">
+              <span id="s-down">↓ 0</span>
+              <span id="s-up">↑ 0</span>
+              <span id="s-io">读写 0 / 0</span>
+              <span id="s-load">负载 —</span>
+            </div>
+          </div>
+          <p class="caption">副屏预览，与 400×240 串口屏同一套数据。</p>
+        </div>
+
+        <div class="controls">
+          <section class="card">
+            <h2>串口副屏</h2>
+            <label>端口
+              <select id="port"></select>
+            </label>
+            <button id="display-btn" class="primary" type="button">开始显示</button>
+            <p class="status" id="display-status">未连接</p>
+          </section>
+          <section class="card">
+            <h2>不接 HDMI</h2>
+            <p class="hint">创建虚拟显示器并阻止系统睡眠，拔掉 HDMI 后 Mac mini 仍保持可运行、可远程。</p>
+            <button id="headless-btn" type="button">开启保持运行</button>
+            <p class="status" id="headless-status">未开启</p>
+          </section>
+        </div>
+      </section>
+
+      <section class="stats">
+        <article class="card">
+          <h2>CPU</h2>
+          <p class="big" id="cpu">—</p>
+          <p class="muted" id="freq"></p>
+          <div class="cores" id="cores"></div>
+        </article>
+        <article class="card">
+          <h2>内存</h2>
+          <p class="big" id="mem">—</p>
+          <p class="muted" id="mem-detail"></p>
+        </article>
+        <article class="card">
+          <h2>磁盘 / 网络</h2>
+          <p class="big" id="disk">—</p>
+          <p class="muted" id="net"></p>
+        </article>
+        <article class="card wide">
+          <h2>进程</h2>
+          <table>
+            <thead><tr><th>名称</th><th>CPU</th><th>内存</th></tr></thead>
+            <tbody id="procs"></tbody>
+          </table>
+        </article>
+      </section>
+    </main>
+  </div>
+  <script src="/app.js"></script>
+</body>
+</html>

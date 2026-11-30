@@ -1,0 +1,7 @@
+{
+  "port": "COM3",
+  "wallpaper": 1,
+  "gauges": ["cpu", "gpu", "memory", "disk", "net"],
+  "texts": ["load", "uptime", "ip", "swap"],
+  "interval": 1000
+}
