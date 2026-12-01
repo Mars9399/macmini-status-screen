@@ -223,6 +223,25 @@ func (p *panel) ptext(s string, x, y, color int) {
 	_ = p.link.command(fmt.Sprintf("PS16(1,%d,%d,'%s',%d,0,0);", x, y, toPanel(s), color))
 }
 
+// outline offsets for readable glyphs on glass / wallpaper (dark halo then ink).
+var textHalo = [][2]int{{-1, 0}, {1, 0}, {0, -1}, {0, 1}, {-1, -1}, {1, -1}, {-1, 1}, {1, 1}}
+
+const outlineColor = 12 // near-black SCC
+
+func (p *panel) ptextOutlined(s string, x, y, color int) {
+	for _, d := range textHalo {
+		p.ptext(s, x+d[0], y+d[1], outlineColor)
+	}
+	p.ptext(s, x, y, color)
+}
+
+func (p *panel) textOutlined(s string, x, y, color, size, bg int) {
+	for _, d := range textHalo {
+		p.text(s, x+d[0], y+d[1], outlineColor, size, bg)
+	}
+	p.text(s, x, y, color, size, bg)
+}
+
 func width(s string, size int) int {
 	n := 0
 	for _, r := range s {
@@ -295,9 +314,9 @@ func (p *panel) put(id, value string, x, y, maxW, color, size, bg int, glass boo
 	if shown != "" {
 		// Glass chrome + wallpaper captions: PS16 so glyph cells stay transparent (no solid SBC boxes).
 		if p.useLayer && (glass && p.glassOK || bg == 9 && !glass) {
-			p.ptext(shown, x, y, color)
+			p.ptextOutlined(shown, x, y, color)
 		} else {
-			p.text(shown, x, y, color, size, bg)
+			p.textOutlined(shown, x, y, color, size, bg)
 		}
 	}
 	p.glyphs[id] = next
@@ -313,16 +332,16 @@ func ringDotPos(cx, cy, radius, stroke, n int) (int, int) {
 	return x, y
 }
 
-func (p *panel) paintTrack(cx, cy, radius, stroke int) {
-	for i := 0; i < stroke; i++ {
-		rr := radius - i
-		if rr > 0 {
-			_ = p.link.command(fmt.Sprintf("CIR(%d,%d,%d,11);", cx, cy, rr))
-		}
+// paintOpaqueRing fills track + hub as solid discs — no wallpaper bleed / pixel loss.
+func (p *panel) paintOpaqueRing(cx, cy, radius, stroke int) {
+	_ = p.link.command(fmt.Sprintf("CIRF(%d,%d,%d,11);", cx, cy, radius))
+	inner := radius - stroke
+	if inner > 6 {
+		_ = p.link.command(fmt.Sprintf("CIRF(%d,%d,%d,8);", cx, cy, inner))
 	}
 }
 
-// ring: differential arc update — never full-clear with solid color 9 (that flashed).
+// ring: fully opaque track/hub/progress — differential arc update (no transparent CIR strokes).
 func (p *panel) ring(id string, cx, cy, radius int, percent float64, color int, label, value string) {
 	if percent < 0 {
 		percent = 0
@@ -331,7 +350,7 @@ func (p *panel) ring(id string, cx, cy, radius int, percent float64, color int, 
 		percent = 100
 	}
 	stroke := 6
-	inner := radius - stroke - 2
+	inner := radius - stroke
 	steps := int(math.Round(percent / 100 * ringMaxSteps))
 	if percent >= 1 && steps < 1 {
 		steps = 1
@@ -342,10 +361,8 @@ func (p *panel) ring(id string, cx, cy, radius int, percent float64, color int, 
 
 	prev, had := p.rings[id]
 	if !had {
-		// First paint only: restore wallpaper under ring, then track + dots + hub.
-		d := radius + 5
-		p.restore(cx-d, cy-d, 2*d+1, 2*d+1, false)
-		p.paintTrack(cx, cy, radius, stroke)
+		// Opaque body first (cover wallpaper completely), then progress dots.
+		p.paintOpaqueRing(cx, cy, radius, stroke)
 		for n := 0; n < steps; n++ {
 			x, y := ringDotPos(cx, cy, radius, stroke, n)
 			_ = p.link.command(fmt.Sprintf("CIRF(%d,%d,3,%d);", x, y, color))
@@ -362,12 +379,11 @@ func (p *panel) ring(id string, cx, cy, radius int, percent float64, color int, 
 		}
 		p.rings[id] = steps
 	} else if steps < prev {
-		// Erase excess dots with track color — no full-circle wipe.
+		// Erase excess dots with opaque track color — no full-circle wipe flash.
 		for n := steps; n < prev; n++ {
 			x, y := ringDotPos(cx, cy, radius, stroke, n)
 			_ = p.link.command(fmt.Sprintf("CIRF(%d,%d,3,11);", x, y))
 		}
-		p.paintTrack(cx, cy, radius, stroke)
 		for n := 0; n < steps; n++ {
 			x, y := ringDotPos(cx, cy, radius, stroke, n)
 			_ = p.link.command(fmt.Sprintf("CIRF(%d,%d,3,%d);", x, y, color))
@@ -379,17 +395,16 @@ func (p *panel) ring(id string, cx, cy, radius int, percent float64, color int, 
 		delete(p.glyphs, id+"v")
 	}
 
-	// id is "g0"…"g4"; metric key passed via label lookup below uses ink by gauge key through draw().
 	valueColor := color
 	if inner > 6 {
 		if g, ok := p.glyphs[id+"v"]; !ok || g.text != value || g.color != valueColor {
 			_ = p.link.command(fmt.Sprintf("CIRF(%d,%d,%d,8);", cx, cy, inner))
 			tx := cx - width(value, 12)/2
-			p.text(value, tx, cy-6, valueColor, 12, 8)
+			p.textOutlined(value, tx, cy-6, valueColor, 12, 8)
 			p.glyphs[id+"v"] = glyph{tx, cy - 6, width(value, 12), 12, value, 8, valueColor, false}
 		}
 	}
-	_ = label // caption colored by draw() with metric label ink
+	_ = label
 }
 
 func (p *panel) marquee(value string, x, y, maxW, color, size, bg int) {
@@ -428,10 +443,10 @@ func (p *panel) marquee(value string, x, y, maxW, color, size, bg int) {
 		return
 	}
 	if p.useLayer && p.glassOK {
-		p.ptext(shown, x, y, color)
+		p.ptextOutlined(shown, x, y, color)
 		return
 	}
-	p.text(shown, x, y, color, size, bg)
+	p.textOutlined(shown, x, y, color, size, bg)
 }
 
 func (p *panel) draw(s sample, gauges, texts []string) {

@@ -17,6 +17,7 @@ fn glass_fill() -> Color32 {
     Color32::from_rgba_unmultiplied(28, 34, 42, 140)
 }
 const TRACK: Color32 = Color32::from_rgb(42, 52, 63);
+const TEXT_OUTLINE: Color32 = Color32::from_rgb(12, 14, 18);
 
 /// Mac SerialPanel bright inks — readable random colors on dark glass.
 const BRIGHT: [(u8, u8, u8); 12] = [
@@ -284,7 +285,8 @@ impl MacStatusApp {
         } else {
             ""
         };
-        painter.text(
+        outlined_text(
+            &painter,
             map(8.0, 17.0),
             egui::Align2::LEFT_CENTER,
             host,
@@ -292,23 +294,25 @@ impl MacStatusApp {
             self.ink("host", false),
         );
         let hdmi = "HDMI";
-        painter.text(
+        outlined_text(
+            &painter,
             map(PANEL_W - 8.0, 17.0),
             egui::Align2::RIGHT_CENTER,
             hdmi,
             egui::FontId::proportional(14.0),
             self.ink("hdmi", false),
         );
-        // Scrolling hardware info — transparent glyphs over glass (no solid text bg)
+        // Scrolling hardware info — outlined glyphs over glass
         let host_w = host.chars().count() as f32 * 8.0;
         let marquee_x = 8.0 + host_w + 12.0;
         let marquee_w = PANEL_W - 8.0 - 48.0 - marquee_x;
         if marquee_w > 40.0 {
             let shown = marquee_slice(&self.sample.hardware, self.marquee_scroll, 28);
-            painter.text(
+            outlined_text(
+                &painter,
                 map(marquee_x, 17.0),
                 egui::Align2::LEFT_CENTER,
-                shown,
+                &shown,
                 egui::FontId::proportional(12.0),
                 self.ink("host", true),
             );
@@ -318,6 +322,7 @@ impl MacStatusApp {
         let centers = gauge_centers(gauges.len());
         let radius = 32.0;
         let cy = 88.0;
+        let stroke = 6.0_f32;
         for (i, key) in gauges.iter().enumerate() {
             if i >= centers.len() {
                 break;
@@ -327,20 +332,23 @@ impl MacStatusApp {
             let color = self.ink(key, false);
             let center = map(cx, cy);
             let r = radius * sc;
-            painter.add(CircleShape::stroke(center, r, Stroke::new(6.0_f32, TRACK)));
+            let stroke_px = stroke * sc;
+            // Fully opaque ring body: solid track disc + solid hub (no wallpaper bleed).
+            painter.add(CircleShape::filled(center, r, TRACK));
+            painter.add(CircleShape::filled(center, (r - stroke_px).max(1.0), CHROME_SOLID));
             let frac = (pct.clamp(0.0, 100.0) / 100.0) as f64;
-            paint_arc(&painter, center, r, frac, color, 6.0);
-            // Ring hub: solid only (panel ABOX in gauge zone drops pixels)
-            painter.add(CircleShape::filled(center, r - 14.0, CHROME_SOLID));
-            painter.text(
+            let arc_r = r - stroke_px * 0.5;
+            paint_arc(&painter, center, arc_r, frac, color, stroke_px);
+            outlined_text(
+                &painter,
                 center,
                 egui::Align2::CENTER_CENTER,
-                label,
+                &label,
                 egui::FontId::proportional(13.0),
                 color,
             );
-            // caption: transparent background (no solid pill)
-            painter.text(
+            outlined_text(
+                &painter,
                 Pos2::new(center.x, center.y + r + 13.0),
                 egui::Align2::CENTER_CENTER,
                 Self::title_of(key),
@@ -366,17 +374,20 @@ impl MacStatusApp {
             if y > 220.0 {
                 break;
             }
-            painter.text(
+            outlined_text(
+                &painter,
                 map(x, y),
                 egui::Align2::LEFT_TOP,
                 Self::title_of(key),
                 egui::FontId::proportional(11.0),
                 self.ink(key, true),
             );
-            painter.text(
+            let value = self.text_value(key);
+            outlined_text(
+                &painter,
                 map(x + 78.0, y),
                 egui::Align2::LEFT_TOP,
-                self.text_value(key),
+                &value,
                 egui::FontId::proportional(11.0),
                 self.ink(key, false),
             );
@@ -542,6 +553,39 @@ impl eframe::App for MacStatusApp {
         self.engine.stop();
         self.prefs.save(&self.prefs_path);
     }
+}
+
+fn outlined_text(
+    painter: &egui::Painter,
+    pos: Pos2,
+    align: egui::Align2,
+    text: &str,
+    font: egui::FontId,
+    color: Color32,
+) {
+    if text.is_empty() {
+        return;
+    }
+    const HALO: [(f32, f32); 8] = [
+        (-1.0, 0.0),
+        (1.0, 0.0),
+        (0.0, -1.0),
+        (0.0, 1.0),
+        (-1.0, -1.0),
+        (1.0, -1.0),
+        (-1.0, 1.0),
+        (1.0, 1.0),
+    ];
+    for (dx, dy) in HALO {
+        painter.text(
+            Pos2::new(pos.x + dx, pos.y + dy),
+            align,
+            text,
+            font.clone(),
+            TEXT_OUTLINE,
+        );
+    }
+    painter.text(pos, align, text, font, color);
 }
 
 fn marquee_slice(value: &str, scroll: usize, max_chars: usize) -> String {
