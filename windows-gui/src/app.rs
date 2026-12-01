@@ -12,13 +12,11 @@ const PANEL_H: f32 = 240.0;
 const SCALE: f32 = 2.0;
 const GAUGE_CENTERS: [f32; 5] = [52.0, 126.0, 200.0, 274.0, 348.0];
 const CHROME_SOLID: Color32 = Color32::from_rgb(28, 34, 42);
-/// Liquid-glass veil for top/dock — translucent, no white stroke (hardware shows jagged BOX edges).
+/// Deeper liquid-glass veil (matches panel ABOX ~18–20) — no white stroke, no text chips.
 fn glass_fill() -> Color32 {
-    Color32::from_rgba_unmultiplied(28, 34, 42, 140)
+    Color32::from_rgba_unmultiplied(28, 34, 42, 210)
 }
 const TRACK: Color32 = Color32::from_rgb(42, 52, 63);
-/// Solid text underlay — low-res panel can't render ±1 outline dots cleanly.
-const TEXT_CHIP: Color32 = Color32::from_rgb(28, 34, 42);
 
 /// Mac SerialPanel bright inks — readable random colors on dark glass.
 const BRIGHT: [(u8, u8, u8); 12] = [
@@ -278,7 +276,7 @@ impl MacStatusApp {
         let origin = rect.min;
         let map = |x: f32, y: f32| Pos2::new(origin.x + x * sc, origin.y + y * sc);
 
-        // title bar — liquid glass, no outline
+        // title bar — deeper frost glass, transparent glyphs (no chip)
         let top = Rect::from_min_max(map(0.0, 0.0), map(PANEL_W, 34.0));
         painter.add(RectShape::filled(top, Rounding::ZERO, glass_fill()));
         let host = if self.prefs.style("host") != ShowAs::Off {
@@ -286,8 +284,7 @@ impl MacStatusApp {
         } else {
             ""
         };
-        chip_text(
-            &painter,
+        painter.text(
             map(8.0, 17.0),
             egui::Align2::LEFT_CENTER,
             host,
@@ -295,28 +292,21 @@ impl MacStatusApp {
             self.ink("host", false),
         );
         let hdmi = "HDMI";
-        chip_text(
-            &painter,
+        painter.text(
             map(PANEL_W - 8.0, 17.0),
             egui::Align2::RIGHT_CENTER,
             hdmi,
             egui::FontId::proportional(14.0),
             self.ink("hdmi", false),
         );
-        // Scrolling hardware info — solid chip strip for sharpness on low-res mirror
+        // Scrolling hardware — transparent over deeper glass
         let host_w = host.chars().count() as f32 * 8.0;
         let marquee_x = 8.0 + host_w + 12.0;
         let marquee_w = PANEL_W - 8.0 - 48.0 - marquee_x;
         if marquee_w > 40.0 {
             let shown = marquee_slice(&self.sample.hardware, self.marquee_scroll, 28);
-            let mpos = map(marquee_x, 17.0);
-            let chip = Rect::from_center_size(
-                mpos,
-                Vec2::new(marquee_w * sc, 16.0),
-            );
-            painter.add(RectShape::filled(chip, Rounding::same(3.0), TEXT_CHIP));
             painter.text(
-                mpos,
+                map(marquee_x, 17.0),
                 egui::Align2::LEFT_CENTER,
                 shown,
                 egui::FontId::proportional(12.0),
@@ -345,7 +335,6 @@ impl MacStatusApp {
             let frac = (pct.clamp(0.0, 100.0) / 100.0) as f64;
             let arc_r = r - stroke_px * 0.5;
             paint_arc(&painter, center, arc_r, frac, color, stroke_px);
-            // Hub already solid — plain text (no outline dots).
             painter.text(
                 center,
                 egui::Align2::CENTER_CENTER,
@@ -353,8 +342,8 @@ impl MacStatusApp {
                 egui::FontId::proportional(13.0),
                 color,
             );
-            chip_text(
-                &painter,
+            // Caption floats on wallpaper (PS16 equivalent) — no chip.
+            painter.text(
                 Pos2::new(center.x, center.y + r + 13.0),
                 egui::Align2::CENTER_CENTER,
                 Self::title_of(key),
@@ -363,7 +352,7 @@ impl MacStatusApp {
             );
         }
 
-        // bottom dock — liquid glass, no white outline
+        // bottom dock — deeper frost, transparent glyphs
         let dock = Rect::from_min_max(map(6.0, 156.0), map(393.0, 234.0));
         let dock_round = Rounding {
             nw: 10.0,
@@ -380,20 +369,17 @@ impl MacStatusApp {
             if y > 220.0 {
                 break;
             }
-            chip_text(
-                &painter,
+            painter.text(
                 map(x, y),
                 egui::Align2::LEFT_TOP,
                 Self::title_of(key),
                 egui::FontId::proportional(11.0),
                 self.ink(key, true),
             );
-            let value = self.text_value(key);
-            chip_text(
-                &painter,
+            painter.text(
                 map(x + 78.0, y),
                 egui::Align2::LEFT_TOP,
-                &value,
+                self.text_value(key),
                 egui::FontId::proportional(11.0),
                 self.ink(key, false),
             );
@@ -559,42 +545,6 @@ impl eframe::App for MacStatusApp {
         self.engine.stop();
         self.prefs.save(&self.prefs_path);
     }
-}
-
-fn chip_text(
-    painter: &egui::Painter,
-    pos: Pos2,
-    align: egui::Align2,
-    text: &str,
-    font: egui::FontId,
-    color: Color32,
-) {
-    if text.is_empty() {
-        return;
-    }
-    let galley = painter.layout_no_wrap(text.to_owned(), font.clone(), color);
-    let size = galley.size() + Vec2::new(8.0, 4.0);
-    let rect = align.anchor_rect(Rect::from_min_size(pos, size));
-    // Re-anchor: align.anchor_rect treats pos as min; for CENTER we need true align.
-    let rect = match (align.x(), align.y()) {
-        (egui::Align::Center, egui::Align::Center) => {
-            Rect::from_center_size(pos, size)
-        }
-        (egui::Align::RIGHT, egui::Align::Center) => Rect::from_min_max(
-            Pos2::new(pos.x - size.x, pos.y - size.y * 0.5),
-            Pos2::new(pos.x, pos.y + size.y * 0.5),
-        ),
-        (egui::Align::LEFT, egui::Align::TOP) => {
-            Rect::from_min_size(pos, size)
-        }
-        (egui::Align::LEFT, egui::Align::Center) => Rect::from_min_max(
-            Pos2::new(pos.x, pos.y - size.y * 0.5),
-            Pos2::new(pos.x + size.x, pos.y + size.y * 0.5),
-        ),
-        _ => rect,
-    };
-    painter.add(RectShape::filled(rect, Rounding::same(3.0), TEXT_CHIP));
-    painter.text(pos, align, text, font, color);
 }
 
 fn marquee_slice(value: &str, scroll: usize, max_chars: usize) -> String {

@@ -158,8 +158,12 @@ func rgb565(r, g, b int) int {
 	return ((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3)
 }
 
+// Deeper frost: readable PS16 text without per-glyph chips or ±1 outlines.
+const glassTopAlpha = 20  // was ~12
+const glassDockAlpha = 18 // was ~10
+
 // paintChrome draws liquid-glass top + dock bars.
-// ABOX alpha ~10–12 = frosted glass. Never BOX outlines (white frames look jagged).
+// Deeper ABOX frost + PS16 glyphs. Never BOX outlines (white frames look jagged).
 // Ring zone stays free of ABOX — rings use solid hubs / CPIC only.
 func (p *panel) paintChrome() {
 	p.glassOK = false
@@ -171,12 +175,12 @@ func (p *panel) paintChrome() {
 		return
 	}
 	_ = p.link.command("SBC(8);")
-	if err := p.link.command("ABOX(1,0,0,399,34,12);"); err != nil {
+	if err := p.link.command(fmt.Sprintf("ABOX(1,0,0,399,34,%d);", glassTopAlpha)); err != nil {
 		_ = p.link.command("BOXF(0,0,399,34,8);")
 		_ = p.link.command("BOXF(6,156,393,234,8);")
 		return
 	}
-	if err := p.link.command("ABOX(1,6,156,393,234,10);"); err != nil {
+	if err := p.link.command(fmt.Sprintf("ABOX(1,6,156,393,234,%d);", glassDockAlpha)); err != nil {
 		_ = p.link.command("BOXF(6,156,393,234,8);")
 		p.glassOK = true
 		return
@@ -223,21 +227,6 @@ func (p *panel) ptext(s string, x, y, color int) {
 	_ = p.link.command(fmt.Sprintf("PS16(1,%d,%d,'%s',%d,0,0);", x, y, toPanel(s), color))
 }
 
-// chipText paints a solid dark underlay then DS text.
-// ±1 outline dots fail on this low-res panel; opaque chips are the readable path.
-func (p *panel) chipText(s string, x, y, color, size int) {
-	if s == "" {
-		return
-	}
-	w := width(s, size)
-	if w < 1 {
-		w = 1
-	}
-	pad := 2
-	_ = p.link.command(fmt.Sprintf("BOXF(%d,%d,%d,%d,8);", x-pad, y-1, x+w+pad, y+size))
-	p.text(s, x, y, color, size, 8)
-}
-
 func width(s string, size int) int {
 	n := 0
 	for _, r := range s {
@@ -266,13 +255,13 @@ func (p *panel) restore(x, y, w, h int, onChrome bool) {
 	}
 	x2, y2 := x+w, y+h-1
 	if onChrome {
-		// Glass chrome: CPIC back to wallpaper first (avoids ABOX stacking), then one ABOX veil.
+		// Glass chrome: CPIC then one ABOX veil at the same deeper frost alpha (no solid chips).
 		_ = p.link.command(fmt.Sprintf("CPIC(%d,%d,%d,%d,%d,%d,%d);", x, y, p.picture, x, y, w, h))
 		if p.glassOK {
 			_ = p.link.command("SBC(8);")
-			alpha := 12
+			alpha := glassTopAlpha
 			if y >= 150 {
-				alpha = 10
+				alpha = glassDockAlpha
 			}
 			if err := p.link.command(fmt.Sprintf("ABOX(1,%d,%d,%d,%d,%d);", x, y, x2, y2, alpha)); err == nil {
 				return
@@ -308,8 +297,12 @@ func (p *panel) put(id, value string, x, y, maxW, color, size, bg int, glass boo
 		p.restore(prev.x, prev.y, cw, prev.h, prev.glass)
 	}
 	if shown != "" {
-		// Solid chip under text — readable on 400×240 panel (no sub-pixel outline).
-		p.chipText(shown, x, y, color, size)
+		// Deeper glass / wallpaper: PS16 transparent glyphs (no chip, no outline dots).
+		if p.useLayer && ((glass && p.glassOK) || (!glass && bg == 9)) {
+			p.ptext(shown, x, y, color)
+		} else {
+			p.text(shown, x, y, color, size, bg)
+		}
 	}
 	p.glyphs[id] = next
 }
@@ -430,14 +423,16 @@ func (p *panel) marquee(value string, x, y, maxW, color, size, bg int) {
 			break
 		}
 	}
-	// Marquee strip: solid chip on glass bar so scrolling text stays sharp on low-res panel.
+	// Marquee on deeper frost: restore glass veil, then PS16 (no solid strip).
 	p.restore(x, y, maxW, size, true)
 	if shown == "" {
 		return
 	}
-	_ = p.link.command(fmt.Sprintf("BOXF(%d,%d,%d,%d,8);", x, y-1, x+maxW, y+size))
-	p.text(shown, x, y, color, size, 8)
-	_ = bg
+	if p.useLayer && p.glassOK {
+		p.ptext(shown, x, y, color)
+	} else {
+		p.text(shown, x, y, color, size, bg)
+	}
 }
 
 func (p *panel) draw(s sample, gauges, texts []string) {
