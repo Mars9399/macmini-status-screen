@@ -5,6 +5,7 @@ package main
 import (
 	"net"
 	"os"
+	"os/exec"
 	"strconv"
 	"strings"
 	"syscall"
@@ -25,7 +26,7 @@ var prevAt time.Time
 
 func collect() sample {
 	now := time.Now()
-	s := sample{host: hostname()}
+	s := sample{host: hostname(), model: windowsModel()}
 	s.cpu = cpuPercent()
 	s.gpu = 0
 	s.memory, s.memText = memory()
@@ -38,9 +39,29 @@ func collect() sample {
 	s.ioText = "0/0"
 	s.cores = coresText()
 	s.pressure = "n/a"
+	s.topText = ""
+	s.battery = 0
+	s.batText = "无"
 	s.hardware = s.cores + "  " + s.memText
 	prevAt = now
 	return s
+}
+
+func windowsModel() string {
+	cmd := exec.Command("wmic", "computersystem", "get", "model")
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	out, err := cmd.Output()
+	if err != nil {
+		return "PC"
+	}
+	for _, line := range strings.Split(string(out), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.EqualFold(line, "Model") {
+			continue
+		}
+		return line
+	}
+	return "PC"
 }
 
 func hostname() string {

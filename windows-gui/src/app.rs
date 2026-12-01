@@ -1,0 +1,485 @@
+use crate::engine::{list_ports, set_prevent_sleep, Engine};
+use crate::prefs::{Prefs, ShowAs, METRICS, WALLPAPERS};
+use crate::sample::{Sample, Sampler};
+use eframe::egui::{self, Color32, Pos2, Rect, Rounding, Sense, Stroke, Vec2};
+use egui::epaint::{CircleShape, PathShape, RectShape};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+const PANEL_W: f32 = 400.0;
+const PANEL_H: f32 = 240.0;
+const SCALE: f32 = 2.0;
+const RING_COLORS: [Color32; 5] = [
+    Color32::from_rgb(0, 186, 214),
+    Color32::from_rgb(232, 148, 48),
+    Color32::from_rgb(56, 196, 110),
+    Color32::from_rgb(90, 150, 255),
+    Color32::from_rgb(232, 72, 72),
+];
+const GAUGE_CENTERS: [f32; 5] = [52.0, 126.0, 200.0, 274.0, 348.0];
+const CHROME: Color32 = Color32::from_rgb(28, 34, 42);
+const TEXT: Color32 = Color32::from_rgb(232, 236, 240);
+const MUTED: Color32 = Color32::from_rgb(160, 170, 184);
+const TRACK: Color32 = Color32::from_rgb(42, 52, 63);
+
+pub struct MacStatusApp {
+    root: PathBuf,
+    prefs_path: PathBuf,
+    prefs: Prefs,
+    draft: Prefs,
+    sample: Sample,
+    sampler: Sampler,
+    engine: Engine,
+    display_on: bool,
+    show_settings: bool,
+    ports: Vec<String>,
+    wallpaper_tex: Option<egui::TextureHandle>,
+    wallpaper_loaded: u8,
+    last_tick: Instant,
+    pic_dir: PathBuf,
+}
+
+impl MacStatusApp {
+    pub fn new(cc: &eframe::CreationContext<'_>, root: PathBuf) -> Self {
+        install_cjk_fonts(&cc.egui_ctx);
+        let prefs_path = root.join("dist/windows-build/gui-prefs.json");
+        let prefs = Prefs::load(&prefs_path);
+        set_prevent_sleep(prefs.prevent_sleep);
+        let mut app = Self {
+            pic_dir: root.join("gpu/MacStatus/pic"),
+            engine: Engine::new(&root),
+            root,
+            prefs_path,
+            draft: prefs.clone(),
+            prefs,
+            sample: Sample::default(),
+            sampler: Sampler::new(),
+            display_on: false,
+            show_settings: false,
+            ports: list_ports(),
+            wallpaper_tex: None,
+            wallpaper_loaded: 0,
+            last_tick: Instant::now() - Duration::from_secs(2),
+        };
+        app.ensure_wallpaper(&cc.egui_ctx);
+        app.sample = app.sampler.tick();
+        app
+    }
+
+    pub fn open_settings_now(&mut self) {
+        self.draft = self.prefs.clone();
+        self.ports = list_ports();
+        self.show_settings = true;
+    }
+
+    fn ensure_wallpaper(&mut self, ctx: &egui::Context) {
+        if self.wallpaper_loaded == self.prefs.wallpaper && self.wallpaper_tex.is_some() {
+            return;
+        }
+        let path = self.pic_dir.join(format!("{}.jpg", self.prefs.wallpaper));
+        self.wallpaper_tex = load_texture(ctx, &path, "wallpaper");
+        self.wallpaper_loaded = self.prefs.wallpaper;
+    }
+
+    fn apply_settings(&mut self) {
+        // clamp gauge overflow like Mac
+        let mut gauges = 0usize;
+        for m in METRICS {
+            let mut style = self.draft.style(m.key);
+            if style == ShowAs::Gauge {
+                if !m.can_gauge || gauges >= 5 {
+                    style = ShowAs::Text;
+                } else {
+                    gauges += 1;
+                }
+            }
+            self.draft.mode.insert(m.key.to_string(), style);
+        }
+        self.prefs = self.draft.clone();
+        self.prefs.save(&self.prefs_path);
+        set_prevent_sleep(self.prefs.prevent_sleep);
+        self.wallpaper_loaded = 0;
+        if self.display_on {
+            let _ = self.engine.start(&self.prefs);
+        } else {
+            self.engine.write_config(&self.prefs);
+        }
+        self.show_settings = false;
+    }
+
+    fn toggle_display(&mut self, on: bool) {
+        self.display_on = on;
+        if on {
+            if let Err(_e) = self.engine.start(&self.prefs) {
+                self.display_on = false;
+            }
+        } else {
+            self.engine.stop();
+        }
+    }
+
+    fn pct_label(&self, key: &str) -> (f32, String) {
+        let s = &self.sample;
+        match key {
+            "cpu" => (s.cpu, format!("{:.0}%", s.cpu)),
+            "gpu" => (s.gpu, format!("{:.0}%", s.gpu)),
+            "memory" => (s.memory, format!("{:.0}%", s.memory)),
+            "disk" => (s.disk, format!("{:.0}%", s.disk)),
+            "net" => (s.net, format!("{:.0}%", s.net)),
+            "swap" => (s.swap, format!("{:.0}%", s.swap)),
+            "battery" => (s.battery, format!("{:.0}%", s.battery)),
+            _ => (0.0, "0%".into()),
+        }
+    }
+
+    fn text_value(&self, key: &str) -> String {
+        let s = &self.sample;
+        match key {
+            "cpu" => format!("{:.0}%", s.cpu),
+            "gpu" => format!("{:.0}%", s.gpu),
+            "memory" => s.mem_text.clone(),
+            "disk" => format!("{:.0}%", s.disk),
+            "net" => s.net_text.clone(),
+            "swap" => format!("{:.0}%", s.swap),
+            "battery" => s.battery_text.clone(),
+            "load" => s.load.clone(),
+            "ip" => s.ip.clone(),
+            "uptime" => s.uptime.clone(),
+            "pressure" => s.pressure.clone(),
+            "diskIO" => s.disk_io.clone(),
+            "cores" => s.cores.clone(),
+            "host" => s.host.clone(),
+            "model" => s.model.clone(),
+            "top" => s.top.clone(),
+            _ => String::new(),
+        }
+    }
+
+    fn title_of(key: &str) -> &'static str {
+        METRICS
+            .iter()
+            .find(|m| m.key == key)
+            .map(|m| m.title)
+            .unwrap_or("?")
+    }
+
+    fn paint_panel(&self, ui: &mut egui::Ui, rect: Rect) {
+        let painter = ui.painter_at(rect);
+        // wallpaper
+        if let Some(tex) = &self.wallpaper_tex {
+            painter.image(
+                tex.id(),
+                rect,
+                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        } else {
+            painter.rect_filled(rect, 0.0, Color32::from_rgb(18, 22, 28));
+        }
+
+        let sc = SCALE;
+        let origin = rect.min;
+        let map = |x: f32, y: f32| Pos2::new(origin.x + x * sc, origin.y + y * sc);
+
+        // top chrome
+        painter.add(RectShape::filled(
+            Rect::from_min_max(map(0.0, 0.0), map(PANEL_W, 34.0)),
+            Rounding::ZERO,
+            CHROME,
+        ));
+        let host = if self.prefs.style("host") != ShowAs::Off {
+            self.sample.host.as_str()
+        } else {
+            ""
+        };
+        painter.text(
+            map(8.0, 17.0),
+            egui::Align2::LEFT_CENTER,
+            host,
+            egui::FontId::proportional(14.0),
+            TEXT,
+        );
+        painter.text(
+            map(PANEL_W - 8.0, 17.0),
+            egui::Align2::RIGHT_CENTER,
+            "HDMI",
+            egui::FontId::proportional(14.0),
+            TEXT,
+        );
+
+        let (gauges, texts) = self.prefs.gauges_and_texts();
+        let centers = gauge_centers(gauges.len());
+        let radius = 32.0;
+        let cy = 88.0;
+        for (i, key) in gauges.iter().enumerate() {
+            if i >= centers.len() {
+                break;
+            }
+            let cx = centers[i];
+            let (pct, label) = self.pct_label(key);
+            let color = RING_COLORS[i % RING_COLORS.len()];
+            let center = map(cx, cy);
+            let r = radius * sc;
+            // track
+            painter.add(CircleShape::stroke(center, r, Stroke::new(6.0_f32, TRACK)));
+            // progress arc
+            let frac = (pct.clamp(0.0, 100.0) / 100.0) as f64;
+            paint_arc(&painter, center, r, frac, color, 6.0);
+            // inner
+            painter.add(CircleShape::filled(center, r - 14.0, CHROME));
+            painter.text(
+                center,
+                egui::Align2::CENTER_CENTER,
+                label,
+                egui::FontId::proportional(13.0),
+                TEXT,
+            );
+            // caption pill
+            let pill = Rect::from_center_size(
+                Pos2::new(center.x, center.y + r + 13.0),
+                Vec2::new(56.0, 18.0),
+            );
+            painter.add(RectShape::filled(pill, Rounding::ZERO, CHROME));
+            painter.text(
+                pill.center(),
+                egui::Align2::CENTER_CENTER,
+                Self::title_of(key),
+                egui::FontId::proportional(11.0),
+                MUTED,
+            );
+        }
+
+        // bottom dock
+        painter.add(RectShape::filled(
+            Rect::from_min_max(map(6.0, 156.0), map(393.0, 234.0)),
+            Rounding::ZERO,
+            CHROME,
+        ));
+        let texts: Vec<_> = texts.into_iter().filter(|t| *t != "host").collect();
+        let columns = [14.0_f32, 206.0];
+        for (row, key) in texts.iter().enumerate() {
+            let x = columns[row % 2];
+            let y = 164.0 + (row / 2) as f32 * 22.0;
+            if y > 220.0 {
+                break;
+            }
+            painter.text(
+                map(x, y),
+                egui::Align2::LEFT_TOP,
+                Self::title_of(key),
+                egui::FontId::proportional(11.0),
+                MUTED,
+            );
+            painter.text(
+                map(x + 78.0, y),
+                egui::Align2::LEFT_TOP,
+                self.text_value(key),
+                egui::FontId::proportional(11.0),
+                TEXT,
+            );
+        }
+    }
+
+    fn settings_panel(&mut self, ui: &mut egui::Ui) {
+        ui.heading("设定");
+        ui.separator();
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label("串口");
+                egui::ComboBox::from_id_salt("port")
+                    .selected_text(self.draft.port.clone())
+                    .show_ui(ui, |ui| {
+                        for p in self.ports.clone() {
+                            ui.selectable_value(&mut self.draft.port, p.clone(), p);
+                        }
+                    });
+                if ui.button("刷新").clicked() {
+                    self.ports = list_ports();
+                    if !self.ports.iter().any(|p| p == &self.draft.port) {
+                        if let Some(first) = self.ports.first().cloned() {
+                            self.draft.port = first;
+                        }
+                    }
+                }
+            });
+
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.label("壁纸");
+                let current = WALLPAPERS
+                    .iter()
+                    .find(|(id, _)| *id == self.draft.wallpaper)
+                    .map(|(id, n)| format!("{id} · {n}"))
+                    .unwrap_or_else(|| self.draft.wallpaper.to_string());
+                egui::ComboBox::from_id_salt("wall")
+                    .selected_text(current)
+                    .show_ui(ui, |ui| {
+                        for (id, name) in WALLPAPERS {
+                            let label = format!("{id} · {name}");
+                            ui.selectable_value(&mut self.draft.wallpaper, *id, label);
+                        }
+                    });
+            });
+
+            ui.add_space(8.0);
+            ui.checkbox(
+                &mut self.draft.prevent_sleep,
+                "防休眠 / 无HDMI（保持系统与显示器清醒）",
+            );
+
+            let mut display = self.display_on;
+            if ui.checkbox(&mut display, "副屏开").changed() {
+                self.toggle_display(display);
+            }
+
+            ui.add_space(8.0);
+            ui.label("副屏项目（圆环最多 5 个；第 6 个仪表自动改文字）");
+            for m in METRICS {
+                ui.horizontal(|ui| {
+                    ui.label(m.title);
+                    let mut style = self.draft.style(m.key);
+                    let options: &[&str] = if m.can_gauge {
+                        &["关", "仪表", "文字"]
+                    } else {
+                        &["关", "文字"]
+                    };
+                    egui::ComboBox::from_id_salt(format!("m-{}", m.key))
+                        .selected_text(style.label())
+                        .width(80.0)
+                        .show_ui(ui, |ui| {
+                            for opt in options {
+                                let v = ShowAs::from_label(opt);
+                                ui.selectable_value(&mut style, v, *opt);
+                            }
+                        });
+                    self.draft.mode.insert(m.key.to_string(), style);
+                });
+            }
+
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                if ui.button("应用").clicked() {
+                    self.apply_settings();
+                }
+                if ui.button("取消").clicked() {
+                    self.draft = self.prefs.clone();
+                    self.show_settings = false;
+                }
+            });
+        });
+    }
+}
+
+impl eframe::App for MacStatusApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.last_tick.elapsed() >= Duration::from_millis(1000) {
+            self.sample = self.sampler.tick();
+            self.last_tick = Instant::now();
+            if self.display_on && !self.engine.is_running() {
+                self.display_on = false;
+            }
+        }
+        self.ensure_wallpaper(ctx);
+        ctx.request_repaint_after(Duration::from_millis(200));
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::none().fill(Color32::from_rgb(12, 16, 20)))
+            .show(ctx, |ui| {
+                if self.show_settings {
+                    self.settings_panel(ui);
+                    return;
+                }
+
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("设定").clicked() {
+                            self.draft = self.prefs.clone();
+                            self.ports = list_ports();
+                            self.show_settings = true;
+                        }
+                    });
+                });
+
+                let avail = ui.available_size();
+                let panel_size = Vec2::new(PANEL_W * SCALE, PANEL_H * SCALE);
+                let offset = Vec2::new(((avail.x - panel_size.x) * 0.5).max(0.0), 4.0);
+                let (allocated, _resp) =
+                    ui.allocate_exact_size(panel_size + Vec2::new(0.0, offset.y), Sense::hover());
+                let rect = Rect::from_min_size(allocated.min + offset, panel_size);
+                self.paint_panel(ui, rect);
+            });
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        set_prevent_sleep(false);
+        self.engine.stop();
+        self.prefs.save(&self.prefs_path);
+    }
+}
+
+fn gauge_centers(count: usize) -> Vec<f32> {
+    let all = GAUGE_CENTERS;
+    let count = count.min(5);
+    match count {
+        0 => vec![],
+        1 => vec![all[2]],
+        2 => vec![all[1], all[3]],
+        3 => vec![all[0], all[2], all[4]],
+        4 => vec![all[0], all[1], all[3], all[4]],
+        _ => all[..count].to_vec(),
+    }
+}
+
+fn paint_arc(painter: &egui::Painter, center: Pos2, radius: f32, frac: f64, color: Color32, width: f32) {
+    if frac <= 0.0 {
+        return;
+    }
+    let steps = ((frac * 48.0).ceil() as usize).max(2);
+    let mut points = Vec::with_capacity(steps + 1);
+    for i in 0..=steps {
+        let t = frac * (i as f64 / steps as f64);
+        // start at top (-90deg), go clockwise (egui y grows down => clockwise is +angle from -PI/2)
+        let ang = -std::f64::consts::FRAC_PI_2 + t * std::f64::consts::TAU;
+        points.push(Pos2::new(
+            center.x + (radius as f64 * ang.cos()) as f32,
+            center.y + (radius as f64 * ang.sin()) as f32,
+        ));
+    }
+    painter.add(PathShape::line(points, Stroke::new(width, color)));
+}
+
+fn load_texture(ctx: &egui::Context, path: &Path, name: &str) -> Option<egui::TextureHandle> {
+    let img = image::open(path).ok()?.into_rgba8();
+    let size = [img.width() as usize, img.height() as usize];
+    let pixels = img.into_raw();
+    let color = egui::ColorImage::from_rgba_unmultiplied(size, &pixels);
+    Some(ctx.load_texture(name, color, egui::TextureOptions::LINEAR))
+}
+
+fn install_cjk_fonts(ctx: &egui::Context) {
+    let candidates = [
+        r"C:\Windows\Fonts\simhei.ttf",
+        r"C:\Windows\Fonts\Deng.ttf",
+        r"C:\Windows\Fonts\simkai.ttf",
+        r"C:\Windows\Fonts\msyh.ttf",
+    ];
+    let Some(bytes) = candidates.iter().find_map(|p| std::fs::read(p).ok()) else {
+        return;
+    };
+    let mut fonts = egui::FontDefinitions::default();
+    fonts.font_data.insert(
+        "cjk".to_owned(),
+        egui::FontData::from_owned(bytes),
+    );
+    fonts
+        .families
+        .entry(egui::FontFamily::Proportional)
+        .or_default()
+        .insert(0, "cjk".to_owned());
+    fonts
+        .families
+        .entry(egui::FontFamily::Monospace)
+        .or_default()
+        .push("cjk".to_owned());
+    ctx.set_fonts(fonts);
+}

@@ -105,7 +105,7 @@ func limitGauges(gauges, texts []string) ([]string, []string) {
 
 func canGauge(key string) bool {
 	switch key {
-	case "cpu", "gpu", "memory", "disk", "net", "swap":
+	case "cpu", "gpu", "memory", "disk", "net", "swap", "battery":
 		return true
 	default:
 		return false

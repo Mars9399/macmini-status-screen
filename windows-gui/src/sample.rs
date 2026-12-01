@@ -1,0 +1,192 @@
+use local_ip_address::local_ip;
+use std::time::{SystemTime, UNIX_EPOCH};
+use sysinfo::{Disks, Networks, System};
+
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+#[derive(Debug, Clone, Default)]
+pub struct Sample {
+    pub host: String,
+    pub model: String,
+    pub cpu: f32,
+    pub gpu: f32,
+    pub memory: f32,
+    pub disk: f32,
+    pub net: f32,
+    pub swap: f32,
+    pub battery: f32,
+    pub mem_text: String,
+    pub net_text: String,
+    pub load: String,
+    pub ip: String,
+    pub uptime: String,
+    pub pressure: String,
+    pub disk_io: String,
+    pub cores: String,
+    pub top: String,
+    pub battery_text: String,
+}
+
+pub struct Sampler {
+    sys: System,
+    disks: Disks,
+    nets: Networks,
+    last_net: std::time::Instant,
+    prev_recv: u64,
+    prev_sent: u64,
+    model: String,
+}
+
+impl Sampler {
+    pub fn new() -> Self {
+        let mut sys = System::new_all();
+        sys.refresh_all();
+        Self {
+            sys,
+            disks: Disks::new_with_refreshed_list(),
+            nets: Networks::new_with_refreshed_list(),
+            last_net: std::time::Instant::now(),
+            prev_recv: 0,
+            prev_sent: 0,
+            model: read_model(),
+        }
+    }
+
+    pub fn tick(&mut self) -> Sample {
+        self.sys.refresh_cpu_all();
+        self.sys.refresh_memory();
+        self.sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+        self.disks.refresh();
+        self.nets.refresh();
+
+        let mut s = Sample::default();
+        s.host = hostname();
+        s.model = self.model.clone();
+        s.cpu = self.sys.global_cpu_usage();
+        s.gpu = 0.0;
+        let total = self.sys.total_memory().max(1) as f32;
+        let used = self.sys.used_memory() as f32;
+        s.memory = used / total * 100.0;
+        s.mem_text = format!("{:.1}/{:.1}G", used / 1e9, total / 1e9);
+        let st = self.sys.total_swap().max(1) as f32;
+        let su = self.sys.used_swap() as f32;
+        s.swap = if self.sys.total_swap() == 0 {
+            0.0
+        } else {
+            su / st * 100.0
+        };
+        s.cores = format!("{}", self.sys.cpus().len());
+
+        s.disk = 0.0;
+        for d in self.disks.list() {
+            let mount = d.mount_point().to_string_lossy().to_uppercase();
+            if mount.starts_with("C:") {
+                let tot = d.total_space().max(1) as f32;
+                let avail = d.available_space() as f32;
+                s.disk = (tot - avail) / tot * 100.0;
+                break;
+            }
+        }
+
+        let mut recv = 0u64;
+        let mut sent = 0u64;
+        for (_name, data) in self.nets.list() {
+            recv = recv.saturating_add(data.total_received());
+            sent = sent.saturating_add(data.total_transmitted());
+        }
+        let now = std::time::Instant::now();
+        let dt = now.duration_since(self.last_net).as_secs_f32().max(0.2);
+        let down = if self.prev_recv == 0 {
+            0.0
+        } else {
+            (recv.saturating_sub(self.prev_recv) as f32) * 8.0 / dt / 1e6
+        };
+        let up = if self.prev_sent == 0 {
+            0.0
+        } else {
+            (sent.saturating_sub(self.prev_sent) as f32) * 8.0 / dt / 1e6
+        };
+        self.prev_recv = recv;
+        self.prev_sent = sent;
+        self.last_net = now;
+        s.net = ((down + up) * 5.0).min(100.0);
+        s.net_text = format!("↓{down:.1} ↑{up:.1}");
+        s.disk_io = "0.0/0.0".into();
+
+        s.load = format!("{:.2}", s.cpu / 100.0);
+        s.uptime = uptime_text();
+        s.pressure = if s.memory < 80.0 {
+            "正常".into()
+        } else if s.memory < 95.0 {
+            "警告".into()
+        } else {
+            "临界".into()
+        };
+        s.ip = local_ip().map(|ip| ip.to_string()).unwrap_or_default();
+
+        let mut best = ("".to_string(), 0.0f32);
+        for (_pid, proc) in self.sys.processes() {
+            let name = proc.name().to_string_lossy().to_string();
+            let cpu = proc.cpu_usage();
+            if name.eq_ignore_ascii_case("System Idle Process") || name.eq_ignore_ascii_case("Idle")
+            {
+                continue;
+            }
+            if cpu > best.1 {
+                best = (name.chars().take(16).collect(), cpu);
+            }
+        }
+        s.top = if best.0.is_empty() {
+            String::new()
+        } else {
+            format!("{} {:.0}%", best.0, best.1)
+        };
+
+        s.battery = 0.0;
+        s.battery_text = "无".into();
+        s
+    }
+}
+
+fn hostname() -> String {
+    System::host_name()
+        .map(|n| n.split('.').next().unwrap_or(&n).to_string())
+        .unwrap_or_else(|| "Windows".into())
+}
+
+fn uptime_text() -> String {
+    let boot = System::boot_time();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let sec = now.saturating_sub(boot);
+    let days = sec / 86400;
+    let hours = (sec % 86400) / 3600;
+    let mins = (sec % 3600) / 60;
+    if days > 0 {
+        format!("{days}天 {hours:02}:{mins:02}")
+    } else {
+        format!("{hours:02}:{mins:02}")
+    }
+}
+
+fn read_model() -> String {
+    let mut cmd = std::process::Command::new("wmic");
+    cmd.args(["computersystem", "get", "model"]);
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
+    let Ok(out) = cmd.output() else {
+        return "PC".into();
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.eq_ignore_ascii_case("Model") {
+            continue;
+        }
+        return line.to_string();
+    }
+    "PC".into()
+}

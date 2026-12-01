@@ -2,11 +2,13 @@ package main
 
 type sample struct {
 	host     string
+	model    string
 	cpu      float64
 	gpu      float64
 	memory   float64
 	disk     float64
 	swap     float64
+	battery  float64
 	netPct   float64
 	memText  string
 	netText  string
@@ -16,6 +18,8 @@ type sample struct {
 	pressure string
 	ioText   string
 	cores    string
+	topText  string
+	batText  string
 	hardware string
 }
 
@@ -33,6 +37,8 @@ func valueOf(key string, s sample) (float64, string) {
 		return s.disk, formatPct(s.disk)
 	case "swap":
 		return s.swap, formatPct(s.swap)
+	case "battery":
+		return s.battery, formatPct(s.battery)
 	default:
 		return 0, ""
 	}
@@ -66,6 +72,15 @@ func textOf(key string, s sample) string {
 		return s.cores
 	case "host":
 		return s.host
+	case "model":
+		return s.model
+	case "top":
+		return s.topText
+	case "battery":
+		if s.batText != "" {
+			return s.batText
+		}
+		return formatPct(s.battery)
 	default:
 		return ""
 	}
