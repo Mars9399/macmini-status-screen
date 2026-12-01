@@ -47,7 +47,7 @@ type panel struct {
 	inks     map[string][2]int // label, value color indices
 	picture  int
 	useLayer bool // BPIC layer 1 ready for ABOX / PS16
-	topGlass bool // top bar may use ABOX; dock is always solid (panel loses pixels with ABOX)
+	glassOK  bool // top+dock ABOX liquid glass (never draw white BOX outlines)
 	scroll   int
 	rng      *rand.Rand
 }
@@ -158,23 +158,31 @@ func rgb565(r, g, b int) int {
 	return ((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3)
 }
 
-// paintChrome draws top/dock bars.
-// Dock MUST be solid — ABOX semi-transparent on this panel drops pixels.
-// Top may use ABOX without outline; never draw white BOX frames (hardware shows harsh edges).
+// paintChrome draws liquid-glass top + dock bars.
+// ABOX alpha ~10–12 = frosted glass. Never BOX outlines (white frames look jagged).
+// Ring zone stays free of ABOX — rings use solid hubs / CPIC only.
 func (p *panel) paintChrome() {
-	p.topGlass = false
+	p.glassOK = false
 	_ = p.link.command(fmt.Sprintf("SCC(8,%d);", rgb565(28, 34, 42)))
-	// Bottom load dock: always opaque solid.
-	_ = p.link.command("BOXF(6,156,393,234,8);")
-	if p.useLayer {
-		_ = p.link.command("SBC(8);")
-		if err := p.link.command("ABOX(1,0,0,399,34,12);"); err == nil {
-			p.topGlass = true
-			// no BOX outline — white frames look jagged on this screen
-			return
-		}
+	if !p.useLayer {
+		_ = p.link.command(fmt.Sprintf("SCC(8,%d);", rgb565(60, 70, 82)))
+		_ = p.link.command("BOXF(0,0,399,34,8);")
+		_ = p.link.command("BOXF(6,156,393,234,8);")
+		return
 	}
-	_ = p.link.command("BOXF(0,0,399,34,8);")
+	_ = p.link.command("SBC(8);")
+	if err := p.link.command("ABOX(1,0,0,399,34,12);"); err != nil {
+		_ = p.link.command("BOXF(0,0,399,34,8);")
+		_ = p.link.command("BOXF(6,156,393,234,8);")
+		return
+	}
+	if err := p.link.command("ABOX(1,6,156,393,234,10);"); err != nil {
+		_ = p.link.command("BOXF(6,156,393,234,8);")
+		p.glassOK = true
+		return
+	}
+	// Intentionally no BOX(...) frost outline — hardware shows harsh white edges.
+	p.glassOK = true
 }
 
 // showPicture switches wallpaper and rebuilds glass chrome.
@@ -243,17 +251,22 @@ func (p *panel) restore(x, y, w, h int, onChrome bool) {
 	}
 	x2, y2 := x+w, y+h-1
 	if onChrome {
-		// Top may be ABOX glass; dock/top fallback are solid 8 (never leave holes).
-		if p.topGlass && y2 <= 34 {
+		// Glass chrome: CPIC back to wallpaper first (avoids ABOX stacking), then one ABOX veil.
+		_ = p.link.command(fmt.Sprintf("CPIC(%d,%d,%d,%d,%d,%d,%d);", x, y, p.picture, x, y, w, h))
+		if p.glassOK {
 			_ = p.link.command("SBC(8);")
-			if err := p.link.command(fmt.Sprintf("ABOX(1,%d,%d,%d,%d,12);", x, y, x2, y2)); err == nil {
+			alpha := 12
+			if y >= 150 {
+				alpha = 10
+			}
+			if err := p.link.command(fmt.Sprintf("ABOX(1,%d,%d,%d,%d,%d);", x, y, x2, y2, alpha)); err == nil {
 				return
 			}
 		}
 		_ = p.link.command(fmt.Sprintf("BOXF(%d,%d,%d,%d,8);", x, y, x2, y2))
 		return
 	}
-	// Caption over wallpaper: restore pic pixels when possible.
+	// Ring / wallpaper captions: CPIC only — never ABOX in the gauge zone (pixel loss).
 	if err := p.link.command(fmt.Sprintf("CPIC(%d,%d,%d,%d,%d,%d,%d);", x, y, p.picture, x, y, w, h)); err == nil {
 		return
 	}
@@ -280,8 +293,8 @@ func (p *panel) put(id, value string, x, y, maxW, color, size, bg int, glass boo
 		p.restore(prev.x, prev.y, cw, prev.h, prev.glass)
 	}
 	if shown != "" {
-		// Transparent PS16 only for wallpaper captions (bg 9). Chrome/dock use solid SBC.
-		if p.useLayer && bg == 9 && !glass {
+		// Glass chrome + wallpaper captions: PS16 so glyph cells stay transparent (no solid SBC boxes).
+		if p.useLayer && (glass && p.glassOK || bg == 9 && !glass) {
 			p.ptext(shown, x, y, color)
 		} else {
 			p.text(shown, x, y, color, size, bg)
@@ -409,7 +422,15 @@ func (p *panel) marquee(value string, x, y, maxW, color, size, bg int) {
 			break
 		}
 	}
-	_ = p.link.command(fmt.Sprintf("BOXF(%d,%d,%d,%d,%d);", x, y, x+maxW, y+size-1, bg))
+	// Clear with glass veil (not solid BOXF) so scrolling text keeps translucent top bar.
+	p.restore(x, y, maxW, size, true)
+	if shown == "" {
+		return
+	}
+	if p.useLayer && p.glassOK {
+		p.ptext(shown, x, y, color)
+		return
+	}
 	p.text(shown, x, y, color, size, bg)
 }
 
@@ -459,7 +480,7 @@ func (p *panel) draw(s sample, gauges, texts []string) {
 		p.put("g"+itoa(i)+"c", titleOf(key), centers[i]-width(titleOf(key), 12)/2, capY, 48, p.ink(key, true), 12, 9, false)
 	}
 
-	// Bottom dock texts sit on solid chrome (not semi-transparent).
+	// Bottom dock texts sit on liquid-glass chrome (PS16 when glassOK).
 	columns := []int{14, 206}
 	row := 0
 	for _, key := range texts {

@@ -12,11 +12,10 @@ const PANEL_H: f32 = 240.0;
 const SCALE: f32 = 2.0;
 const GAUGE_CENTERS: [f32; 5] = [52.0, 126.0, 200.0, 274.0, 348.0];
 const CHROME_SOLID: Color32 = Color32::from_rgb(28, 34, 42);
-fn top_bar_fill() -> Color32 {
-    // Soft top bar (no white outline). Dock stays fully opaque on hardware.
-    Color32::from_rgba_unmultiplied(28, 34, 42, 200)
+/// Liquid-glass veil for top/dock — translucent, no white stroke (hardware shows jagged BOX edges).
+fn glass_fill() -> Color32 {
+    Color32::from_rgba_unmultiplied(28, 34, 42, 140)
 }
-const DOCK_FILL: Color32 = Color32::from_rgb(28, 34, 42);
 const TRACK: Color32 = Color32::from_rgb(42, 52, 63);
 
 /// Mac SerialPanel bright inks — readable random colors on dark glass.
@@ -277,9 +276,9 @@ impl MacStatusApp {
         let origin = rect.min;
         let map = |x: f32, y: f32| Pos2::new(origin.x + x * sc, origin.y + y * sc);
 
-        // title bar — soft fill, no white outline (hardware shows jagged BOX frames)
+        // title bar — liquid glass, no outline
         let top = Rect::from_min_max(map(0.0, 0.0), map(PANEL_W, 34.0));
-        painter.add(RectShape::filled(top, Rounding::ZERO, top_bar_fill()));
+        painter.add(RectShape::filled(top, Rounding::ZERO, glass_fill()));
         let host = if self.prefs.style("host") != ShowAs::Off {
             self.sample.host.as_str()
         } else {
@@ -300,7 +299,7 @@ impl MacStatusApp {
             egui::FontId::proportional(14.0),
             self.ink("hdmi", false),
         );
-        // Scrolling hardware info between host and HDMI (Mac marquee)
+        // Scrolling hardware info — transparent glyphs over glass (no solid text bg)
         let host_w = host.chars().count() as f32 * 8.0;
         let marquee_x = 8.0 + host_w + 12.0;
         let marquee_w = PANEL_W - 8.0 - 48.0 - marquee_x;
@@ -331,6 +330,7 @@ impl MacStatusApp {
             painter.add(CircleShape::stroke(center, r, Stroke::new(6.0_f32, TRACK)));
             let frac = (pct.clamp(0.0, 100.0) / 100.0) as f64;
             paint_arc(&painter, center, r, frac, color, 6.0);
+            // Ring hub: solid only (panel ABOX in gauge zone drops pixels)
             painter.add(CircleShape::filled(center, r - 14.0, CHROME_SOLID));
             painter.text(
                 center,
@@ -349,9 +349,15 @@ impl MacStatusApp {
             );
         }
 
-        // bottom dock — opaque solid (semi-transparent ABOX drops pixels on panel)
+        // bottom dock — liquid glass, no white outline
         let dock = Rect::from_min_max(map(6.0, 156.0), map(393.0, 234.0));
-        painter.add(RectShape::filled(dock, Rounding::ZERO, DOCK_FILL));
+        let dock_round = Rounding {
+            nw: 10.0,
+            ne: 10.0,
+            sw: 10.0,
+            se: 10.0,
+        };
+        painter.add(RectShape::filled(dock, dock_round, glass_fill()));
         let texts: Vec<_> = texts.into_iter().filter(|t| *t != "host").collect();
         let columns = [14.0_f32, 206.0];
         for (row, key) in texts.iter().enumerate() {
