@@ -1,5 +1,13 @@
 #!/usr/bin/env python3
-"""Build 400x240 wallpaper UI JPEGs and a GpuMaker project zip (.gpu).
+"""Build 400x240 wallpaper JPEGs and a *source* GpuMaker project zip.
+
+NOTE: The zip written to gpu/MacStatus.gpu by this script is ONLY
+MacStatus/pic + MacStatus/src. Uploading that alone causes a BLACK SCREEN
+because the panel needs flash RGB565 payloads (temp/pic.sbin).
+
+For a complete uploadable package use:
+  python screen-preview/rebuild_flash_gpu.py
+which writes the GpuMaker flash zip (prj.ini + pic.idx/pic.sbin + fonts).
 
 On macOS, wallpapers can be converted from system HEIC via `sips`.
 On Windows/Linux (or when `gpu/raw/{n}.png` already exists), those PNGs are used.
