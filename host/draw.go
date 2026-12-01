@@ -40,16 +40,19 @@ func (l *link) command(body string) error {
 }
 
 type panel struct {
-	link    link
-	glyphs  map[string]glyph
-	rings   map[string]int
-	picture int
+	link     link
+	glyphs   map[string]glyph
+	rings    map[string]int
+	picture  int
+	useLayer bool // BPIC layer 1 ready for ABOX / PS16
+	glassOK  bool
 }
 
 type glyph struct {
 	x, y, w, h int
 	text       string
 	bg         int
+	glass      bool
 }
 
 func newPanel(p *port, picture int) *panel {
@@ -60,8 +63,6 @@ func (p *panel) setup() {
 	_ = p.link.command("STDM;")
 	time.Sleep(300 * time.Millisecond)
 	_ = p.link.command("DR0;")
-	// Match Mac SerialPanel palette: readable light ink on dark chrome,
-	// dedicated track/inner fills so text SBC can match solid surfaces.
 	colors := [][3]int{
 		{0, 0, 0},       // 0
 		{232, 236, 240}, // 1 text primary
@@ -71,35 +72,95 @@ func (p *panel) setup() {
 		{56, 196, 110},  // 5 accent green
 		{90, 150, 255},  // 6 accent blue
 		{232, 72, 72},   // 7 accent red
-		{28, 34, 42},    // 8 chrome / ring inner
+		{28, 34, 42},    // 8 glass veil / ring inner
 		{18, 22, 28},    // 9 deep bg
 		{48, 58, 70},    // 10
 		{42, 52, 64},    // 11 ring track
 		{12, 14, 18},    // 12
+		{255, 255, 255}, // 13 frost highlight
 	}
 	for i, c := range colors {
 		_ = p.link.command(fmt.Sprintf("SCC(%d,%d);", i, rgb565(c[0], c[1], c[2])))
 	}
 	_ = p.link.command("SBC(9);")
 	_ = p.link.command("CLS(9);")
-	if err := p.link.command(fmt.Sprintf("PIC(0,0,%d);", p.picture)); err != nil {
-		_ = p.link.command("CLS(9);")
+
+	// Prefer BPIC layer so ABOX / PS16 can composite glass + transparent glyphs.
+	if err := p.link.command(fmt.Sprintf("BPIC(1,0,0,%d);", p.picture)); err != nil {
+		p.useLayer = false
+		if err2 := p.link.command(fmt.Sprintf("PIC(0,0,%d);", p.picture)); err2 != nil {
+			_ = p.link.command("CLS(9);")
+		}
+	} else {
+		p.useLayer = true
 	}
+	p.paintGlass()
 }
 
 func rgb565(r, g, b int) int {
 	return ((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3)
 }
 
+// paintGlass draws semi-transparent liquid-glass bars (title + dock).
+// ABOX per: 0=clear … 31=opaque. ~10–14 reads as frosted glass.
+func (p *panel) paintGlass() {
+	p.glassOK = false
+	if !p.useLayer {
+		// Fallback: lighter frosted solid (no ABOX support).
+		_ = p.link.command(fmt.Sprintf("SCC(8,%d);", rgb565(60, 70, 82)))
+		_ = p.link.command("BOXF(0,0,399,34,8);")
+		_ = p.link.command("BOXF(6,156,393,234,8);")
+		return
+	}
+	_ = p.link.command("SBC(8);")
+	if err := p.link.command("ABOX(1,0,0,399,34,12);"); err != nil {
+		_ = p.link.command("BOXF(0,0,399,34,8);")
+		_ = p.link.command("BOXF(6,156,393,234,8);")
+		return
+	}
+	if err := p.link.command("ABOX(1,6,156,393,234,10);"); err != nil {
+		_ = p.link.command("BOXF(6,156,393,234,8);")
+		return
+	}
+	_ = p.link.command("BOX(0,0,399,34,13);")
+	_ = p.link.command("BOX(6,156,393,234,13);")
+	p.glassOK = true
+}
+
+// showPicture switches wallpaper and rebuilds glass chrome.
+func (p *panel) showPicture(id int) {
+	if id < 1 || id > 6 {
+		id = 1
+	}
+	if id == p.picture && (p.useLayer || p.glassOK) {
+		return
+	}
+	p.picture = id
+	p.glyphs = map[string]glyph{}
+	p.rings = map[string]int{}
+	if p.useLayer {
+		if err := p.link.command(fmt.Sprintf("BPIC(1,0,0,%d);", id)); err != nil {
+			_ = p.link.command(fmt.Sprintf("PIC(0,0,%d);", id))
+			p.useLayer = false
+		}
+	} else {
+		_ = p.link.command(fmt.Sprintf("PIC(0,0,%d);", id))
+	}
+	p.paintGlass()
+}
+
 func (p *panel) text(s string, x, y, color, size, bg int) {
-	// SBC must equal the solid surface under the glyph. Empty pixels then
-	// match that surface instead of painting a contrasting opaque box.
 	_ = p.link.command(fmt.Sprintf("SBC(%d);", bg))
 	cmd := "DS16"
 	if size <= 12 {
 		cmd = "DS12"
 	}
 	_ = p.link.command(fmt.Sprintf("%s(%d,%d,'%s',%d);", cmd, x, y, toPanel(s), color))
+}
+
+// ptext draws glyphs with transparent background via PS16 (layer 1).
+func (p *panel) ptext(s string, x, y, color int) {
+	_ = p.link.command(fmt.Sprintf("PS16(1,%d,%d,'%s',%d,0,0);", x, y, toPanel(s), color))
 }
 
 func width(s string, size int) int {
@@ -121,27 +182,75 @@ func fit(s string, maxW, size int) string {
 	return s
 }
 
-func (p *panel) put(id, value string, x, y, maxW, color, size, bg int) {
+func (p *panel) restore(x, y, w, h int, glass bool) {
+	if w < 1 {
+		w = 1
+	}
+	if h < 1 {
+		h = 1
+	}
+	x2, y2 := x+w, y+h-1
+	// Prefer CPIC (exact wallpaper/glass pixels) over ABOX recomposite — avoids shimmer.
+	if err := p.link.command(fmt.Sprintf("CPIC(%d,%d,%d,%d,%d,%d,%d);", x, y, p.picture, x, y, w, h)); err == nil {
+		return
+	}
+	if glass && p.glassOK {
+		_ = p.link.command("SBC(8);")
+		_ = p.link.command(fmt.Sprintf("ABOX(1,%d,%d,%d,%d,10);", x, y, x2, y2))
+		return
+	}
+	_ = p.link.command(fmt.Sprintf("BOXF(%d,%d,%d,%d,9);", x, y, x2, y2))
+}
+
+func (p *panel) put(id, value string, x, y, maxW, color, size, bg int, glass bool) {
 	shown := fit(value, maxW, size)
+	// Fixed pad width reduces layout jitter / partial restores when values change length.
+	fieldW := maxW
+	if fieldW < 1 {
+		fieldW = 1
+	}
 	w := width(shown, size)
 	if w < 1 {
 		w = 1
 	}
-	next := glyph{x, y, w, size, shown, bg}
+	next := glyph{x, y, fieldW, size, shown, bg, glass}
 	if prev, ok := p.glyphs[id]; ok && prev == next {
 		return
 	}
 	if prev, ok := p.glyphs[id]; ok {
-		_ = p.link.command(fmt.Sprintf("BOXF(%d,%d,%d,%d,%d);", prev.x, prev.y, prev.x+max(prev.w, w), prev.y+prev.h-1, prev.bg))
+		cw := max(prev.w, fieldW)
+		p.restore(prev.x, prev.y, cw, prev.h, prev.glass)
 	}
 	if shown != "" {
-		p.text(shown, x, y, color, size, bg)
+		if p.useLayer && (glass || bg == 9) {
+			p.ptext(shown, x, y, color)
+		} else {
+			p.text(shown, x, y, color, size, bg)
+		}
 	}
 	p.glyphs[id] = next
 }
 
-// ring mirrors Mac SerialPanel: CIRF/CIR track + dotted progress arc.
-// CBOF is not reliable on this panel firmware and produced missing rings.
+const ringMaxSteps = 60
+
+func ringDotPos(cx, cy, radius, stroke, n int) (int, int) {
+	mid := float64(radius) - float64(stroke)/2
+	ang := -math.Pi/2 + (float64(n)+0.5)*(2*math.Pi/float64(ringMaxSteps))
+	x := int(math.Round(float64(cx) + mid*math.Cos(ang)))
+	y := int(math.Round(float64(cy) + mid*math.Sin(ang)))
+	return x, y
+}
+
+func (p *panel) paintTrack(cx, cy, radius, stroke int) {
+	for i := 0; i < stroke; i++ {
+		rr := radius - i
+		if rr > 0 {
+			_ = p.link.command(fmt.Sprintf("CIR(%d,%d,%d,11);", cx, cy, rr))
+		}
+	}
+}
+
+// ring: differential arc update — never full-clear with solid color 9 (that flashed).
 func (p *panel) ring(id string, cx, cy, radius int, percent float64, color int, label, value string) {
 	if percent < 0 {
 		percent = 0
@@ -149,66 +258,85 @@ func (p *panel) ring(id string, cx, cy, radius int, percent float64, color int, 
 	if percent > 100 {
 		percent = 100
 	}
-	bucket := int(math.Round(percent / 5))
 	stroke := 6
 	inner := radius - stroke - 2
-	if prev, ok := p.rings[id]; !ok || prev != bucket {
-		p.rings[id] = bucket
-		_ = p.link.command(fmt.Sprintf("CIRF(%d,%d,%d,9);", cx, cy, radius+2))
-		for i := 0; i < stroke; i++ {
-			rr := radius - i
-			if rr > 0 {
-				_ = p.link.command(fmt.Sprintf("CIR(%d,%d,%d,11);", cx, cy, rr))
-			}
-		}
-		steps := int(math.Round(360 * percent / 100 / 6))
-		if percent >= 1 && steps < 1 {
-			steps = 1
-		}
-		if steps > 0 {
-			mid := float64(radius) - float64(stroke)/2
-			for n := 0; n < steps; n++ {
-				ang := -math.Pi/2 + (float64(n)+0.5)*(2*math.Pi*(percent/100)/float64(steps))
-				x := int(math.Round(float64(cx) + mid*math.Cos(ang)))
-				y := int(math.Round(float64(cy) + mid*math.Sin(ang)))
-				_ = p.link.command(fmt.Sprintf("CIRF(%d,%d,3,%d);", x, y, color))
-			}
+	steps := int(math.Round(percent / 100 * ringMaxSteps))
+	if percent >= 1 && steps < 1 {
+		steps = 1
+	}
+	if steps > ringMaxSteps {
+		steps = ringMaxSteps
+	}
+
+	prev, had := p.rings[id]
+	if !had {
+		// First paint only: restore wallpaper under ring, then track + dots + hub.
+		d := radius + 5
+		p.restore(cx-d, cy-d, 2*d+1, 2*d+1, false)
+		p.paintTrack(cx, cy, radius, stroke)
+		for n := 0; n < steps; n++ {
+			x, y := ringDotPos(cx, cy, radius, stroke, n)
+			_ = p.link.command(fmt.Sprintf("CIRF(%d,%d,3,%d);", x, y, color))
 		}
 		if inner > 6 {
 			_ = p.link.command(fmt.Sprintf("CIRF(%d,%d,%d,8);", cx, cy, inner))
 		}
-		capY := cy + radius + 4
-		_ = p.link.command(fmt.Sprintf("BOXF(%d,%d,%d,%d,8);", cx-28, capY-1, cx+28, capY+13))
+		p.rings[id] = steps
 		delete(p.glyphs, id+"v")
-		delete(p.glyphs, id+"c")
+	} else if steps > prev {
+		for n := prev; n < steps; n++ {
+			x, y := ringDotPos(cx, cy, radius, stroke, n)
+			_ = p.link.command(fmt.Sprintf("CIRF(%d,%d,3,%d);", x, y, color))
+		}
+		p.rings[id] = steps
+	} else if steps < prev {
+		// Erase excess dots with track color — no full-circle wipe.
+		for n := steps; n < prev; n++ {
+			x, y := ringDotPos(cx, cy, radius, stroke, n)
+			_ = p.link.command(fmt.Sprintf("CIRF(%d,%d,3,11);", x, y))
+		}
+		p.paintTrack(cx, cy, radius, stroke)
+		for n := 0; n < steps; n++ {
+			x, y := ringDotPos(cx, cy, radius, stroke, n)
+			_ = p.link.command(fmt.Sprintf("CIRF(%d,%d,3,%d);", x, y, color))
+		}
+		if inner > 6 {
+			_ = p.link.command(fmt.Sprintf("CIRF(%d,%d,%d,8);", cx, cy, inner))
+		}
+		p.rings[id] = steps
+		delete(p.glyphs, id+"v")
 	}
+
 	if inner > 6 {
 		if g, ok := p.glyphs[id+"v"]; !ok || g.text != value {
 			_ = p.link.command(fmt.Sprintf("CIRF(%d,%d,%d,8);", cx, cy, inner))
 			tx := cx - width(value, 12)/2
 			p.text(value, tx, cy-6, 1, 12, 8)
-			p.glyphs[id+"v"] = glyph{tx, cy - 6, width(value, 12), 12, value, 8}
+			p.glyphs[id+"v"] = glyph{tx, cy - 6, width(value, 12), 12, value, 8, false}
 		}
 	}
+	// Caption under ring: transparent (no solid pill).
 	capY := cy + radius + 4
-	p.put(id+"c", label, cx-width(label, 12)/2, capY, 48, 2, 12, 8)
+	p.put(id+"c", label, cx-width(label, 12)/2, capY, 48, 2, 12, 9, false)
 }
 
 func (p *panel) draw(s sample, gauges, texts []string) {
-	// Top chrome: solid bar so host/status text SBC matches a flat surface.
 	if _, ok := p.glyphs["bar"]; !ok {
-		_ = p.link.command("BOXF(0,0,399,34,8);")
-		p.glyphs["bar"] = glyph{w: 400, h: 34, text: "bar", bg: 8}
-	}
-	// Bottom chrome: readable text dock over wallpaper (avoids dark glyph boxes
-	// floating on photo with mismatched SBC).
-	if _, ok := p.glyphs["dock"]; !ok {
-		_ = p.link.command("BOXF(6,156,393,234,8);")
-		p.glyphs["dock"] = glyph{w: 388, h: 78, text: "dock", bg: 8}
+		if !p.glassOK && !p.useLayer {
+			p.paintGlass()
+		} else if p.useLayer && !p.glassOK {
+			p.paintGlass()
+		} else if p.glassOK {
+			// already painted in setup
+		} else {
+			p.paintGlass()
+		}
+		p.glyphs["bar"] = glyph{w: 400, h: 34, text: "bar", bg: 8, glass: true}
+		p.glyphs["dock"] = glyph{w: 388, h: 78, text: "dock", bg: 8, glass: true}
 	}
 
-	p.put("host", s.host, 8, 8, 160, 1, 16, 8)
-	p.put("hdmi", "HDMI", 320, 8, 70, 1, 16, 8)
+	p.put("host", s.host, 8, 8, 160, 1, 16, 8, true)
+	p.put("hdmi", "HDMI", 320, 8, 70, 1, 16, 8, true)
 
 	colors := []int{3, 4, 5, 6, 7}
 	centers := gaugeCenters(len(gauges))
@@ -226,9 +354,8 @@ func (p *panel) draw(s sample, gauges, texts []string) {
 		if y > 220 {
 			break
 		}
-		// Text sits on dock chrome (color 8), so SBC(8) reads as transparent-to-panel.
-		p.put("l"+key, titleOf(key), x, y, 70, 2, 12, 8)
-		p.put("v"+key, textOf(key, s), x+72, y, 110, 1, 12, 8)
+		p.put("l"+key, titleOf(key), x, y, 70, 2, 12, 8, true)
+		p.put("v"+key, textOf(key, s), x+72, y, 110, 1, 12, 8, true)
 		row++
 	}
 }

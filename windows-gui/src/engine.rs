@@ -50,6 +50,9 @@ impl Engine {
         let cfg = EngineConfig {
             port: &prefs.port,
             wallpaper: prefs.wallpaper,
+            wallpaper_auto: prefs.wallpaper_auto,
+            wallpaper_random: prefs.wallpaper_random,
+            wallpaper_seconds: prefs.wallpaper_seconds.max(5),
             gauges,
             texts,
             interval: 1000,

@@ -23,19 +23,23 @@ var (
 
 var prevIdle, prevKernel, prevUser uint64
 var prevAt time.Time
+var cachedModel string
+var smoothCPU, smoothMem, smoothDisk, smoothNet, smoothSwap float64
+var smoothInit bool
 
 func collect() sample {
 	now := time.Now()
 	s := sample{host: hostname(), model: windowsModel()}
-	s.cpu = cpuPercent()
+	rawCPU := cpuPercent()
 	s.gpu = 0
-	s.memory, s.memText = memory()
-	s.disk = disk()
+	var rawMem float64
+	rawMem, s.memText = memory()
+	rawDisk := disk()
 	s.swap = 0
 	s.uptime = uptimeText()
 	s.ip = firstIP()
-	s.loadText = formatPct(s.cpu)
-	s.netText, s.netPct = netSample(now.Sub(prevAt).Seconds())
+	var rawNet float64
+	s.netText, rawNet = netSample(now.Sub(prevAt).Seconds())
 	s.ioText = "0/0"
 	s.cores = coresText()
 	s.pressure = "n/a"
@@ -43,25 +47,49 @@ func collect() sample {
 	s.battery = 0
 	s.batText = "无"
 	s.hardware = s.cores + "  " + s.memText
+	// EMA dampens ring step chatter that caused visible redraw flashes.
+	s.cpu, s.memory, s.disk, s.netPct, s.swap = smoothPercents(rawCPU, rawMem, rawDisk, rawNet, 0)
+	s.loadText = formatPct(s.cpu)
 	prevAt = now
 	return s
 }
 
+func smoothPercents(cpu, mem, disk, net, swap float64) (float64, float64, float64, float64, float64) {
+	const a = 0.35
+	if !smoothInit {
+		smoothCPU, smoothMem, smoothDisk, smoothNet, smoothSwap = cpu, mem, disk, net, swap
+		smoothInit = true
+		return cpu, mem, disk, net, swap
+	}
+	smoothCPU = smoothCPU*(1-a) + cpu*a
+	smoothMem = smoothMem*(1-a) + mem*a
+	smoothDisk = smoothDisk*(1-a) + disk*a
+	smoothNet = smoothNet*(1-a) + net*a
+	smoothSwap = smoothSwap*(1-a) + swap*a
+	return smoothCPU, smoothMem, smoothDisk, smoothNet, smoothSwap
+}
+
 func windowsModel() string {
+	if cachedModel != "" {
+		return cachedModel
+	}
 	cmd := exec.Command("wmic", "computersystem", "get", "model")
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 	out, err := cmd.Output()
 	if err != nil {
-		return "PC"
+		cachedModel = "PC"
+		return cachedModel
 	}
 	for _, line := range strings.Split(string(out), "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" || strings.EqualFold(line, "Model") {
 			continue
 		}
-		return line
+		cachedModel = line
+		return cachedModel
 	}
-	return "PC"
+	cachedModel = "PC"
+	return cachedModel
 }
 
 func hostname() string {

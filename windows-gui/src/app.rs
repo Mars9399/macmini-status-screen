@@ -17,7 +17,13 @@ const RING_COLORS: [Color32; 5] = [
     Color32::from_rgb(232, 72, 72),
 ];
 const GAUGE_CENTERS: [f32; 5] = [52.0, 126.0, 200.0, 274.0, 348.0];
-const CHROME: Color32 = Color32::from_rgb(28, 34, 42);
+const CHROME_SOLID: Color32 = Color32::from_rgb(28, 34, 42);
+fn glass_fill() -> Color32 {
+    Color32::from_rgba_unmultiplied(28, 34, 42, 140)
+}
+fn glass_edge() -> Color32 {
+    Color32::from_rgba_unmultiplied(255, 255, 255, 55)
+}
 const TEXT: Color32 = Color32::from_rgb(232, 236, 240);
 const MUTED: Color32 = Color32::from_rgb(160, 170, 184);
 const TRACK: Color32 = Color32::from_rgb(42, 52, 63);
@@ -36,6 +42,7 @@ pub struct MacStatusApp {
     wallpaper_tex: Option<egui::TextureHandle>,
     wallpaper_loaded: u8,
     last_tick: Instant,
+    last_wall: Instant,
     pic_dir: PathBuf,
 }
 
@@ -60,10 +67,26 @@ impl MacStatusApp {
             wallpaper_tex: None,
             wallpaper_loaded: 0,
             last_tick: Instant::now() - Duration::from_secs(2),
+            last_wall: Instant::now(),
         };
         app.ensure_wallpaper(&cc.egui_ctx);
         app.sample = app.sampler.tick();
         app
+    }
+
+    fn rotate_wallpaper(&mut self, force_random: bool) {
+        let mut prefs = self.prefs.clone();
+        if force_random {
+            prefs.wallpaper_random = true;
+        }
+        let next = prefs.next_wallpaper(self.prefs.wallpaper);
+        self.prefs.wallpaper = next;
+        self.draft.wallpaper = next;
+        self.wallpaper_loaded = 0;
+        self.last_wall = Instant::now();
+        self.prefs.save(&self.prefs_path);
+        // Engine hot-reloads wallpaper from gui-config.json each frame.
+        self.engine.write_config(&self.prefs);
     }
 
     pub fn open_settings_now(&mut self) {
@@ -96,9 +119,13 @@ impl MacStatusApp {
             self.draft.mode.insert(m.key.to_string(), style);
         }
         self.prefs = self.draft.clone();
+        if self.prefs.wallpaper_seconds < 5 {
+            self.prefs.wallpaper_seconds = 5;
+        }
         self.prefs.save(&self.prefs_path);
         set_prevent_sleep(self.prefs.prevent_sleep);
         self.wallpaper_loaded = 0;
+        self.last_wall = Instant::now();
         if self.display_on {
             let _ = self.engine.start(&self.prefs);
         } else {
@@ -181,12 +208,10 @@ impl MacStatusApp {
         let origin = rect.min;
         let map = |x: f32, y: f32| Pos2::new(origin.x + x * sc, origin.y + y * sc);
 
-        // top chrome
-        painter.add(RectShape::filled(
-            Rect::from_min_max(map(0.0, 0.0), map(PANEL_W, 34.0)),
-            Rounding::ZERO,
-            CHROME,
-        ));
+        // title bar — liquid glass (semi-transparent)
+        let top = Rect::from_min_max(map(0.0, 0.0), map(PANEL_W, 34.0));
+        painter.add(RectShape::filled(top, Rounding::ZERO, glass_fill()));
+        painter.add(RectShape::stroke(top, Rounding::ZERO, Stroke::new(1.0_f32, glass_edge())));
         let host = if self.prefs.style("host") != ShowAs::Off {
             self.sample.host.as_str()
         } else {
@@ -220,13 +245,10 @@ impl MacStatusApp {
             let color = RING_COLORS[i % RING_COLORS.len()];
             let center = map(cx, cy);
             let r = radius * sc;
-            // track
             painter.add(CircleShape::stroke(center, r, Stroke::new(6.0_f32, TRACK)));
-            // progress arc
             let frac = (pct.clamp(0.0, 100.0) / 100.0) as f64;
             paint_arc(&painter, center, r, frac, color, 6.0);
-            // inner
-            painter.add(CircleShape::filled(center, r - 14.0, CHROME));
+            painter.add(CircleShape::filled(center, r - 14.0, CHROME_SOLID));
             painter.text(
                 center,
                 egui::Align2::CENTER_CENTER,
@@ -234,14 +256,9 @@ impl MacStatusApp {
                 egui::FontId::proportional(13.0),
                 TEXT,
             );
-            // caption pill
-            let pill = Rect::from_center_size(
-                Pos2::new(center.x, center.y + r + 13.0),
-                Vec2::new(56.0, 18.0),
-            );
-            painter.add(RectShape::filled(pill, Rounding::ZERO, CHROME));
+            // caption: transparent background (no solid pill)
             painter.text(
-                pill.center(),
+                Pos2::new(center.x, center.y + r + 13.0),
                 egui::Align2::CENTER_CENTER,
                 Self::title_of(key),
                 egui::FontId::proportional(11.0),
@@ -249,12 +266,16 @@ impl MacStatusApp {
             );
         }
 
-        // bottom dock
-        painter.add(RectShape::filled(
-            Rect::from_min_max(map(6.0, 156.0), map(393.0, 234.0)),
-            Rounding::ZERO,
-            CHROME,
-        ));
+        // bottom dock — liquid glass
+        let dock = Rect::from_min_max(map(6.0, 156.0), map(393.0, 234.0));
+        let dock_round = Rounding {
+            nw: 10.0,
+            ne: 10.0,
+            sw: 10.0,
+            se: 10.0,
+        };
+        painter.add(RectShape::filled(dock, dock_round, glass_fill()));
+        painter.add(RectShape::stroke(dock, dock_round, Stroke::new(1.0_f32, glass_edge())));
         let texts: Vec<_> = texts.into_iter().filter(|t| *t != "host").collect();
         let columns = [14.0_f32, 206.0];
         for (row, key) in texts.iter().enumerate() {
@@ -319,6 +340,24 @@ impl MacStatusApp {
                             ui.selectable_value(&mut self.draft.wallpaper, *id, label);
                         }
                     });
+                if ui.button("随机切换").clicked() {
+                    let next = {
+                        let mut tmp = self.draft.clone();
+                        tmp.wallpaper_random = true;
+                        tmp.next_wallpaper(self.draft.wallpaper)
+                    };
+                    self.draft.wallpaper = next;
+                }
+            });
+            ui.checkbox(&mut self.draft.wallpaper_random, "随机切换壁纸（自动更换时随机，否则顺序）");
+            ui.checkbox(&mut self.draft.wallpaper_auto, "按间隔自动替换壁纸");
+            ui.horizontal(|ui| {
+                ui.label("更换间隔（秒）");
+                ui.add(
+                    egui::DragValue::new(&mut self.draft.wallpaper_seconds)
+                        .range(5..=3600)
+                        .speed(1.0),
+                );
             });
 
             ui.add_space(8.0);
@@ -377,6 +416,10 @@ impl eframe::App for MacStatusApp {
             self.last_tick = Instant::now();
             if self.display_on && !self.engine.is_running() {
                 self.display_on = false;
+            }
+            let secs = self.prefs.wallpaper_seconds.max(5) as u64;
+            if self.prefs.wallpaper_auto && self.last_wall.elapsed() >= Duration::from_secs(secs) {
+                self.rotate_wallpaper(false);
             }
         }
         self.ensure_wallpaper(ctx);

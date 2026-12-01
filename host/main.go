@@ -4,17 +4,21 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"math/rand"
 	"os"
 	"strings"
 	"time"
 )
 
 type config struct {
-	Port      string   `json:"port"`
-	Wallpaper int      `json:"wallpaper"`
-	Gauges    []string `json:"gauges"`
-	Texts     []string `json:"texts"`
-	Interval  int      `json:"interval"`
+	Port              string   `json:"port"`
+	Wallpaper         int      `json:"wallpaper"`
+	WallpaperAuto     bool     `json:"wallpaper_auto"`
+	WallpaperRandom   bool     `json:"wallpaper_random"`
+	WallpaperSeconds  int      `json:"wallpaper_seconds"`
+	Gauges            []string `json:"gauges"`
+	Texts             []string `json:"texts"`
+	Interval          int      `json:"interval"`
 }
 
 func main() {
@@ -34,19 +38,97 @@ func main() {
 	if interval < 500*time.Millisecond {
 		interval = time.Second
 	}
+	wallEvery := time.Duration(cfg.WallpaperSeconds) * time.Second
+	if wallEvery < 5*time.Second {
+		wallEvery = 60 * time.Second
+	}
+	nextWall := time.Now().Add(wallEvery)
+	rng := rand.New(rand.NewSource(time.Now().UnixNano()))
 	for {
+		// Hot-reload wallpaper prefs from config so GUI can update without full restart.
+		externalWall := false
+		if latest := peekWallpaper(*path); latest != nil {
+			cfg.WallpaperAuto = latest.WallpaperAuto
+			cfg.WallpaperRandom = latest.WallpaperRandom
+			if latest.WallpaperSeconds >= 5 {
+				cfg.WallpaperSeconds = latest.WallpaperSeconds
+				wallEvery = time.Duration(cfg.WallpaperSeconds) * time.Second
+			}
+			if latest.Wallpaper >= 1 && latest.Wallpaper <= 6 && latest.Wallpaper != cfg.Wallpaper {
+				cfg.Wallpaper = latest.Wallpaper
+				view.showPicture(cfg.Wallpaper)
+				nextWall = time.Now().Add(wallEvery)
+				externalWall = true
+			}
+		}
+		// Headless auto-rotate when GUI is not driving the change this tick.
+		if !externalWall && cfg.WallpaperAuto && time.Now().After(nextWall) {
+			cfg.Wallpaper = nextWallpaper(cfg.Wallpaper, cfg.WallpaperRandom, rng)
+			view.showPicture(cfg.Wallpaper)
+			nextWall = time.Now().Add(wallEvery)
+			// Persist so GUI mirror can follow if it reloads prefs later.
+			persistWallpaper(*path, cfg.Wallpaper)
+		}
 		view.draw(collect(), cfg.Gauges, cfg.Texts)
 		time.Sleep(interval)
 	}
 }
 
+func nextWallpaper(current int, random bool, rng *rand.Rand) int {
+	if random {
+		for i := 0; i < 8; i++ {
+			n := rng.Intn(6) + 1
+			if n != current {
+				return n
+			}
+		}
+		return current%6 + 1
+	}
+	if current < 1 || current >= 6 {
+		return 1
+	}
+	return current + 1
+}
+
+func peekWallpaper(path string) *config {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil
+	}
+	var cfg config
+	if json.Unmarshal(data, &cfg) != nil {
+		return nil
+	}
+	return &cfg
+}
+
+func persistWallpaper(path string, wallpaper int) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return
+	}
+	var raw map[string]any
+	if json.Unmarshal(data, &raw) != nil {
+		return
+	}
+	raw["wallpaper"] = wallpaper
+	out, err := json.MarshalIndent(raw, "", "  ")
+	if err != nil {
+		return
+	}
+	_ = os.WriteFile(path, out, 0644)
+}
+
 func loadConfig(path string) config {
 	cfg := config{
-		Port:      defaultPort(),
-		Wallpaper: 1,
-		Gauges:    []string{"cpu", "gpu", "memory", "disk", "net"},
-		Texts:     []string{"load", "uptime", "ip", "swap"},
-		Interval:  1000,
+		Port:             defaultPort(),
+		Wallpaper:        1,
+		WallpaperAuto:    false,
+		WallpaperRandom:  true,
+		WallpaperSeconds: 60,
+		Gauges:           []string{"cpu", "gpu", "memory", "disk", "net"},
+		Texts:            []string{"load", "uptime", "ip", "swap"},
+		Interval:         1000,
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -58,6 +140,9 @@ func loadConfig(path string) config {
 	}
 	if cfg.Wallpaper < 1 || cfg.Wallpaper > 6 {
 		cfg.Wallpaper = 1
+	}
+	if cfg.WallpaperSeconds < 5 {
+		cfg.WallpaperSeconds = 60
 	}
 	if len(cfg.Gauges) == 0 {
 		cfg.Gauges = []string{"cpu", "gpu", "memory", "disk", "net"}

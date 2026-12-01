@@ -67,8 +67,22 @@ pub const WALLPAPERS: &[(u8, &str)] = &[
 pub struct Prefs {
     pub port: String,
     pub wallpaper: u8,
+    #[serde(default)]
+    pub wallpaper_auto: bool,
+    #[serde(default = "default_true")]
+    pub wallpaper_random: bool,
+    #[serde(default = "default_wall_secs")]
+    pub wallpaper_seconds: u32,
     pub prevent_sleep: bool,
     pub mode: BTreeMap<String, ShowAs>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_wall_secs() -> u32 {
+    60
 }
 
 impl Default for Prefs {
@@ -93,6 +107,9 @@ impl Default for Prefs {
         Self {
             port: "COM11".into(),
             wallpaper: 1,
+            wallpaper_auto: false,
+            wallpaper_random: true,
+            wallpaper_seconds: 60,
             prevent_sleep: true,
             mode,
         }
@@ -104,7 +121,14 @@ impl Prefs {
         let Ok(raw) = std::fs::read_to_string(path) else {
             return Self::default();
         };
-        serde_json::from_str(&raw).unwrap_or_default()
+        let mut prefs: Self = serde_json::from_str(&raw).unwrap_or_default();
+        if prefs.wallpaper < 1 || prefs.wallpaper > 6 {
+            prefs.wallpaper = 1;
+        }
+        if prefs.wallpaper_seconds < 5 {
+            prefs.wallpaper_seconds = 60;
+        }
+        prefs
     }
 
     pub fn save(&self, path: &Path) {
@@ -142,12 +166,40 @@ impl Prefs {
         }
         (gauges, texts)
     }
+
+    pub fn next_wallpaper(&self, current: u8) -> u8 {
+        if self.wallpaper_random {
+            for _ in 0..8 {
+                let n = (simple_rand() % 6) as u8 + 1;
+                if n != current {
+                    return n;
+                }
+            }
+            current % 6 + 1
+        } else if current < 1 || current >= 6 {
+            1
+        } else {
+            current + 1
+        }
+    }
+}
+
+fn simple_rand() -> u32 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let t = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u32)
+        .unwrap_or(1);
+    t.wrapping_mul(1664525).wrapping_add(1013904223)
 }
 
 #[derive(Debug, Serialize)]
 pub struct EngineConfig<'a> {
     pub port: &'a str,
     pub wallpaper: u8,
+    pub wallpaper_auto: bool,
+    pub wallpaper_random: bool,
+    pub wallpaper_seconds: u32,
     pub gauges: Vec<&'a str>,
     pub texts: Vec<&'a str>,
     pub interval: u32,
