@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"math"
+	"math/rand"
 	"strings"
 	"time"
 )
@@ -43,20 +44,42 @@ type panel struct {
 	link     link
 	glyphs   map[string]glyph
 	rings    map[string]int
+	inks     map[string][2]int // label, value color indices
 	picture  int
 	useLayer bool // BPIC layer 1 ready for ABOX / PS16
 	glassOK  bool
+	rng      *rand.Rand
 }
 
 type glyph struct {
 	x, y, w, h int
 	text       string
 	bg         int
+	color      int
 	glass      bool
 }
 
 func newPanel(p *port, picture int) *panel {
-	return &panel{link: link{port: p}, glyphs: map[string]glyph{}, rings: map[string]int{}, picture: picture}
+	return &panel{
+		link:    link{port: p},
+		glyphs:  map[string]glyph{},
+		rings:   map[string]int{},
+		inks:    map[string][2]int{},
+		picture: picture,
+		rng:     rand.New(rand.NewSource(time.Now().UnixNano())),
+	}
+}
+
+// Mac-aligned bright palette (SCC 20+); readable on dark glass / wallpaper.
+var brightRGB = [][3]int{
+	{255, 99, 132}, {255, 159, 64}, {255, 205, 86}, {120, 220, 140},
+	{80, 200, 220}, {90, 150, 255}, {180, 120, 255}, {255, 130, 200},
+	{255, 180, 120}, {160, 255, 190}, {255, 230, 140}, {140, 190, 255},
+}
+
+var inkKeys = []string{
+	"host", "hdmi", "cpu", "gpu", "memory", "disk", "net", "swap", "battery",
+	"model", "uptime", "pressure", "diskIO", "load", "ip", "top", "cores",
 }
 
 func (p *panel) setup() {
@@ -82,6 +105,10 @@ func (p *panel) setup() {
 	for i, c := range colors {
 		_ = p.link.command(fmt.Sprintf("SCC(%d,%d);", i, rgb565(c[0], c[1], c[2])))
 	}
+	for i, c := range brightRGB {
+		_ = p.link.command(fmt.Sprintf("SCC(%d,%d);", 20+i, rgb565(c[0], c[1], c[2])))
+	}
+	p.prepareInks()
 	_ = p.link.command("SBC(9);")
 	_ = p.link.command("CLS(9);")
 
@@ -95,6 +122,35 @@ func (p *panel) setup() {
 		p.useLayer = true
 	}
 	p.paintGlass()
+}
+
+func (p *panel) prepareInks() {
+	if p.rng == nil {
+		p.rng = rand.New(rand.NewSource(time.Now().UnixNano()))
+	}
+	order := p.rng.Perm(len(brightRGB))
+	p.inks = map[string][2]int{}
+	for i, key := range inkKeys {
+		a := 20 + order[i%len(order)]
+		b := 20 + order[(i+3)%len(order)]
+		if a == b {
+			b = 20 + order[(i+5)%len(order)]
+		}
+		p.inks[key] = [2]int{a, b}
+	}
+}
+
+func (p *panel) ink(key string, label bool) int {
+	if pair, ok := p.inks[key]; ok {
+		if label {
+			return pair[0]
+		}
+		return pair[1]
+	}
+	if label {
+		return 2
+	}
+	return 1
 }
 
 func rgb565(r, g, b int) int {
@@ -138,6 +194,7 @@ func (p *panel) showPicture(id int) {
 	p.picture = id
 	p.glyphs = map[string]glyph{}
 	p.rings = map[string]int{}
+	p.prepareInks()
 	if p.useLayer {
 		if err := p.link.command(fmt.Sprintf("BPIC(1,0,0,%d);", id)); err != nil {
 			_ = p.link.command(fmt.Sprintf("PIC(0,0,%d);", id))
@@ -213,7 +270,7 @@ func (p *panel) put(id, value string, x, y, maxW, color, size, bg int, glass boo
 	if w < 1 {
 		w = 1
 	}
-	next := glyph{x, y, fieldW, size, shown, bg, glass}
+	next := glyph{x, y, fieldW, size, shown, bg, color, glass}
 	if prev, ok := p.glyphs[id]; ok && prev == next {
 		return
 	}
@@ -307,17 +364,17 @@ func (p *panel) ring(id string, cx, cy, radius int, percent float64, color int, 
 		delete(p.glyphs, id+"v")
 	}
 
+	// id is "g0"…"g4"; metric key passed via label lookup below uses ink by gauge key through draw().
+	valueColor := color
 	if inner > 6 {
-		if g, ok := p.glyphs[id+"v"]; !ok || g.text != value {
+		if g, ok := p.glyphs[id+"v"]; !ok || g.text != value || g.color != valueColor {
 			_ = p.link.command(fmt.Sprintf("CIRF(%d,%d,%d,8);", cx, cy, inner))
 			tx := cx - width(value, 12)/2
-			p.text(value, tx, cy-6, 1, 12, 8)
-			p.glyphs[id+"v"] = glyph{tx, cy - 6, width(value, 12), 12, value, 8, false}
+			p.text(value, tx, cy-6, valueColor, 12, 8)
+			p.glyphs[id+"v"] = glyph{tx, cy - 6, width(value, 12), 12, value, 8, valueColor, false}
 		}
 	}
-	// Caption under ring: transparent (no solid pill).
-	capY := cy + radius + 4
-	p.put(id+"c", label, cx-width(label, 12)/2, capY, 48, 2, 12, 9, false)
+	_ = label // caption colored by draw() with metric label ink
 }
 
 func (p *panel) draw(s sample, gauges, texts []string) {
@@ -335,15 +392,27 @@ func (p *panel) draw(s sample, gauges, texts []string) {
 		p.glyphs["dock"] = glyph{w: 388, h: 78, text: "dock", bg: 8, glass: true}
 	}
 
-	p.put("host", s.host, 8, 8, 160, 1, 16, 8, true)
-	p.put("hdmi", "HDMI", 320, 8, 70, 1, 16, 8, true)
+	if len(p.inks) == 0 {
+		p.prepareInks()
+	}
+	p.put("host", s.host, 8, 8, 160, p.ink("host", false), 16, 8, true)
+	p.put("hdmi", "HDMI", 320, 8, 70, p.ink("hdmi", false), 16, 8, true)
 
-	colors := []int{3, 4, 5, 6, 7}
+	ringAccents := []int{3, 4, 5, 6, 7}
 	centers := gaugeCenters(len(gauges))
 	const radius = 32
 	for i := 0; i < len(centers) && i < len(gauges); i++ {
-		pct, label := valueOf(gauges[i], s)
-		p.ring("g"+itoa(i), centers[i], 88, radius, pct, colors[i%len(colors)], titleOf(gauges[i]), label)
+		key := gauges[i]
+		pct, label := valueOf(key, s)
+		arc := ringAccents[i%len(ringAccents)]
+		// Prefer metric ink for arc + caption + center % so each gauge is a random color.
+		if c := p.ink(key, false); c >= 20 {
+			arc = c
+		}
+		p.ring("g"+itoa(i), centers[i], 88, radius, pct, arc, titleOf(key), label)
+		// Re-put caption with label ink (ring used arc color for both).
+		capY := 88 + radius + 4
+		p.put("g"+itoa(i)+"c", titleOf(key), centers[i]-width(titleOf(key), 12)/2, capY, 48, p.ink(key, true), 12, 9, false)
 	}
 
 	columns := []int{14, 206}
@@ -354,8 +423,8 @@ func (p *panel) draw(s sample, gauges, texts []string) {
 		if y > 220 {
 			break
 		}
-		p.put("l"+key, titleOf(key), x, y, 70, 2, 12, 8, true)
-		p.put("v"+key, textOf(key, s), x+72, y, 110, 1, 12, 8, true)
+		p.put("l"+key, titleOf(key), x, y, 70, p.ink(key, true), 12, 8, true)
+		p.put("v"+key, textOf(key, s), x+72, y, 110, p.ink(key, false), 12, 8, true)
 		row++
 	}
 }

@@ -3,19 +3,13 @@ use crate::prefs::{Prefs, ShowAs, METRICS, WALLPAPERS};
 use crate::sample::{Sample, Sampler};
 use eframe::egui::{self, Color32, Pos2, Rect, Rounding, Sense, Stroke, Vec2};
 use egui::epaint::{CircleShape, PathShape, RectShape};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const PANEL_W: f32 = 400.0;
 const PANEL_H: f32 = 240.0;
 const SCALE: f32 = 2.0;
-const RING_COLORS: [Color32; 5] = [
-    Color32::from_rgb(0, 186, 214),
-    Color32::from_rgb(232, 148, 48),
-    Color32::from_rgb(56, 196, 110),
-    Color32::from_rgb(90, 150, 255),
-    Color32::from_rgb(232, 72, 72),
-];
 const GAUGE_CENTERS: [f32; 5] = [52.0, 126.0, 200.0, 274.0, 348.0];
 const CHROME_SOLID: Color32 = Color32::from_rgb(28, 34, 42);
 fn glass_fill() -> Color32 {
@@ -24,9 +18,28 @@ fn glass_fill() -> Color32 {
 fn glass_edge() -> Color32 {
     Color32::from_rgba_unmultiplied(255, 255, 255, 55)
 }
-const TEXT: Color32 = Color32::from_rgb(232, 236, 240);
-const MUTED: Color32 = Color32::from_rgb(160, 170, 184);
 const TRACK: Color32 = Color32::from_rgb(42, 52, 63);
+
+/// Mac SerialPanel bright inks — readable random colors on dark glass.
+const BRIGHT: [(u8, u8, u8); 12] = [
+    (255, 99, 132),
+    (255, 159, 64),
+    (255, 205, 86),
+    (120, 220, 140),
+    (80, 200, 220),
+    (90, 150, 255),
+    (180, 120, 255),
+    (255, 130, 200),
+    (255, 180, 120),
+    (160, 255, 190),
+    (255, 230, 140),
+    (140, 190, 255),
+];
+
+const INK_KEYS: &[&str] = &[
+    "host", "hdmi", "cpu", "gpu", "memory", "disk", "net", "swap", "battery", "model", "uptime",
+    "pressure", "diskIO", "load", "ip", "top", "cores",
+];
 
 pub struct MacStatusApp {
     root: PathBuf,
@@ -44,6 +57,8 @@ pub struct MacStatusApp {
     last_tick: Instant,
     last_wall: Instant,
     pic_dir: PathBuf,
+    /// key -> (label_color, value_color)
+    inks: HashMap<String, (Color32, Color32)>,
 }
 
 impl MacStatusApp {
@@ -68,10 +83,62 @@ impl MacStatusApp {
             wallpaper_loaded: 0,
             last_tick: Instant::now() - Duration::from_secs(2),
             last_wall: Instant::now(),
+            inks: HashMap::new(),
         };
+        app.reshuffle_inks();
         app.ensure_wallpaper(&cc.egui_ctx);
         app.sample = app.sampler.tick();
         app
+    }
+
+    fn reshuffle_inks(&mut self) {
+        let mut order: Vec<usize> = (0..BRIGHT.len()).collect();
+        // Fisher–Yates with time seed
+        let mut seed = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(1);
+        for i in (1..order.len()).rev() {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let j = (seed as usize) % (i + 1);
+            order.swap(i, j);
+        }
+        self.inks.clear();
+        for (i, key) in INK_KEYS.iter().enumerate() {
+            let a = BRIGHT[order[i % order.len()]];
+            let b = BRIGHT[order[(i + 3) % order.len()]];
+            let b = if a == b {
+                BRIGHT[order[(i + 5) % order.len()]]
+            } else {
+                b
+            };
+            self.inks.insert(
+                (*key).to_string(),
+                (
+                    Color32::from_rgb(a.0, a.1, a.2),
+                    Color32::from_rgb(b.0, b.1, b.2),
+                ),
+            );
+        }
+    }
+
+    fn ink(&self, key: &str, label: bool) -> Color32 {
+        match self.inks.get(key) {
+            Some((l, v)) => {
+                if label {
+                    *l
+                } else {
+                    *v
+                }
+            }
+            None => {
+                if label {
+                    Color32::from_rgb(160, 170, 184)
+                } else {
+                    Color32::from_rgb(232, 236, 240)
+                }
+            }
+        }
     }
 
     fn rotate_wallpaper(&mut self, force_random: bool) {
@@ -84,6 +151,7 @@ impl MacStatusApp {
         self.draft.wallpaper = next;
         self.wallpaper_loaded = 0;
         self.last_wall = Instant::now();
+        self.reshuffle_inks();
         self.prefs.save(&self.prefs_path);
         // Engine hot-reloads wallpaper from gui-config.json each frame.
         self.engine.write_config(&self.prefs);
@@ -222,14 +290,14 @@ impl MacStatusApp {
             egui::Align2::LEFT_CENTER,
             host,
             egui::FontId::proportional(14.0),
-            TEXT,
+            self.ink("host", false),
         );
         painter.text(
             map(PANEL_W - 8.0, 17.0),
             egui::Align2::RIGHT_CENTER,
             "HDMI",
             egui::FontId::proportional(14.0),
-            TEXT,
+            self.ink("hdmi", false),
         );
 
         let (gauges, texts) = self.prefs.gauges_and_texts();
@@ -242,7 +310,7 @@ impl MacStatusApp {
             }
             let cx = centers[i];
             let (pct, label) = self.pct_label(key);
-            let color = RING_COLORS[i % RING_COLORS.len()];
+            let color = self.ink(key, false);
             let center = map(cx, cy);
             let r = radius * sc;
             painter.add(CircleShape::stroke(center, r, Stroke::new(6.0_f32, TRACK)));
@@ -254,7 +322,7 @@ impl MacStatusApp {
                 egui::Align2::CENTER_CENTER,
                 label,
                 egui::FontId::proportional(13.0),
-                TEXT,
+                color,
             );
             // caption: transparent background (no solid pill)
             painter.text(
@@ -262,7 +330,7 @@ impl MacStatusApp {
                 egui::Align2::CENTER_CENTER,
                 Self::title_of(key),
                 egui::FontId::proportional(11.0),
-                MUTED,
+                self.ink(key, true),
             );
         }
 
@@ -289,14 +357,14 @@ impl MacStatusApp {
                 egui::Align2::LEFT_TOP,
                 Self::title_of(key),
                 egui::FontId::proportional(11.0),
-                MUTED,
+                self.ink(key, true),
             );
             painter.text(
                 map(x + 78.0, y),
                 egui::Align2::LEFT_TOP,
                 self.text_value(key),
                 egui::FontId::proportional(11.0),
-                TEXT,
+                self.ink(key, false),
             );
         }
     }
