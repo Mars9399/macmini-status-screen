@@ -223,23 +223,19 @@ func (p *panel) ptext(s string, x, y, color int) {
 	_ = p.link.command(fmt.Sprintf("PS16(1,%d,%d,'%s',%d,0,0);", x, y, toPanel(s), color))
 }
 
-// outline offsets for readable glyphs on glass / wallpaper (dark halo then ink).
-var textHalo = [][2]int{{-1, 0}, {1, 0}, {0, -1}, {0, 1}, {-1, -1}, {1, -1}, {-1, 1}, {1, 1}}
-
-const outlineColor = 12 // near-black SCC
-
-func (p *panel) ptextOutlined(s string, x, y, color int) {
-	for _, d := range textHalo {
-		p.ptext(s, x+d[0], y+d[1], outlineColor)
+// chipText paints a solid dark underlay then DS text.
+// ±1 outline dots fail on this low-res panel; opaque chips are the readable path.
+func (p *panel) chipText(s string, x, y, color, size int) {
+	if s == "" {
+		return
 	}
-	p.ptext(s, x, y, color)
-}
-
-func (p *panel) textOutlined(s string, x, y, color, size, bg int) {
-	for _, d := range textHalo {
-		p.text(s, x+d[0], y+d[1], outlineColor, size, bg)
+	w := width(s, size)
+	if w < 1 {
+		w = 1
 	}
-	p.text(s, x, y, color, size, bg)
+	pad := 2
+	_ = p.link.command(fmt.Sprintf("BOXF(%d,%d,%d,%d,8);", x-pad, y-1, x+w+pad, y+size))
+	p.text(s, x, y, color, size, 8)
 }
 
 func width(s string, size int) int {
@@ -312,12 +308,8 @@ func (p *panel) put(id, value string, x, y, maxW, color, size, bg int, glass boo
 		p.restore(prev.x, prev.y, cw, prev.h, prev.glass)
 	}
 	if shown != "" {
-		// Glass chrome + wallpaper captions: PS16 so glyph cells stay transparent (no solid SBC boxes).
-		if p.useLayer && (glass && p.glassOK || bg == 9 && !glass) {
-			p.ptextOutlined(shown, x, y, color)
-		} else {
-			p.textOutlined(shown, x, y, color, size, bg)
-		}
+		// Solid chip under text — readable on 400×240 panel (no sub-pixel outline).
+		p.chipText(shown, x, y, color, size)
 	}
 	p.glyphs[id] = next
 }
@@ -400,7 +392,8 @@ func (p *panel) ring(id string, cx, cy, radius int, percent float64, color int, 
 		if g, ok := p.glyphs[id+"v"]; !ok || g.text != value || g.color != valueColor {
 			_ = p.link.command(fmt.Sprintf("CIRF(%d,%d,%d,8);", cx, cy, inner))
 			tx := cx - width(value, 12)/2
-			p.textOutlined(value, tx, cy-6, valueColor, 12, 8)
+			// Hub already solid color 8 — DS with matching SBC (no outline dots).
+			p.text(value, tx, cy-6, valueColor, 12, 8)
 			p.glyphs[id+"v"] = glyph{tx, cy - 6, width(value, 12), 12, value, 8, valueColor, false}
 		}
 	}
@@ -437,16 +430,14 @@ func (p *panel) marquee(value string, x, y, maxW, color, size, bg int) {
 			break
 		}
 	}
-	// Clear with glass veil (not solid BOXF) so scrolling text keeps translucent top bar.
+	// Marquee strip: solid chip on glass bar so scrolling text stays sharp on low-res panel.
 	p.restore(x, y, maxW, size, true)
 	if shown == "" {
 		return
 	}
-	if p.useLayer && p.glassOK {
-		p.ptextOutlined(shown, x, y, color)
-		return
-	}
-	p.textOutlined(shown, x, y, color, size, bg)
+	_ = p.link.command(fmt.Sprintf("BOXF(%d,%d,%d,%d,8);", x, y-1, x+maxW, y+size))
+	p.text(shown, x, y, color, size, 8)
+	_ = bg
 }
 
 func (p *panel) draw(s sample, gauges, texts []string) {

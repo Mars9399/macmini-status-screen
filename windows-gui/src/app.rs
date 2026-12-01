@@ -17,7 +17,8 @@ fn glass_fill() -> Color32 {
     Color32::from_rgba_unmultiplied(28, 34, 42, 140)
 }
 const TRACK: Color32 = Color32::from_rgb(42, 52, 63);
-const TEXT_OUTLINE: Color32 = Color32::from_rgb(12, 14, 18);
+/// Solid text underlay — low-res panel can't render ±1 outline dots cleanly.
+const TEXT_CHIP: Color32 = Color32::from_rgb(28, 34, 42);
 
 /// Mac SerialPanel bright inks — readable random colors on dark glass.
 const BRIGHT: [(u8, u8, u8); 12] = [
@@ -285,7 +286,7 @@ impl MacStatusApp {
         } else {
             ""
         };
-        outlined_text(
+        chip_text(
             &painter,
             map(8.0, 17.0),
             egui::Align2::LEFT_CENTER,
@@ -294,7 +295,7 @@ impl MacStatusApp {
             self.ink("host", false),
         );
         let hdmi = "HDMI";
-        outlined_text(
+        chip_text(
             &painter,
             map(PANEL_W - 8.0, 17.0),
             egui::Align2::RIGHT_CENTER,
@@ -302,17 +303,22 @@ impl MacStatusApp {
             egui::FontId::proportional(14.0),
             self.ink("hdmi", false),
         );
-        // Scrolling hardware info — outlined glyphs over glass
+        // Scrolling hardware info — solid chip strip for sharpness on low-res mirror
         let host_w = host.chars().count() as f32 * 8.0;
         let marquee_x = 8.0 + host_w + 12.0;
         let marquee_w = PANEL_W - 8.0 - 48.0 - marquee_x;
         if marquee_w > 40.0 {
             let shown = marquee_slice(&self.sample.hardware, self.marquee_scroll, 28);
-            outlined_text(
-                &painter,
-                map(marquee_x, 17.0),
+            let mpos = map(marquee_x, 17.0);
+            let chip = Rect::from_center_size(
+                mpos,
+                Vec2::new(marquee_w * sc, 16.0),
+            );
+            painter.add(RectShape::filled(chip, Rounding::same(3.0), TEXT_CHIP));
+            painter.text(
+                mpos,
                 egui::Align2::LEFT_CENTER,
-                &shown,
+                shown,
                 egui::FontId::proportional(12.0),
                 self.ink("host", true),
             );
@@ -339,15 +345,15 @@ impl MacStatusApp {
             let frac = (pct.clamp(0.0, 100.0) / 100.0) as f64;
             let arc_r = r - stroke_px * 0.5;
             paint_arc(&painter, center, arc_r, frac, color, stroke_px);
-            outlined_text(
-                &painter,
+            // Hub already solid — plain text (no outline dots).
+            painter.text(
                 center,
                 egui::Align2::CENTER_CENTER,
                 &label,
                 egui::FontId::proportional(13.0),
                 color,
             );
-            outlined_text(
+            chip_text(
                 &painter,
                 Pos2::new(center.x, center.y + r + 13.0),
                 egui::Align2::CENTER_CENTER,
@@ -374,7 +380,7 @@ impl MacStatusApp {
             if y > 220.0 {
                 break;
             }
-            outlined_text(
+            chip_text(
                 &painter,
                 map(x, y),
                 egui::Align2::LEFT_TOP,
@@ -383,7 +389,7 @@ impl MacStatusApp {
                 self.ink(key, true),
             );
             let value = self.text_value(key);
-            outlined_text(
+            chip_text(
                 &painter,
                 map(x + 78.0, y),
                 egui::Align2::LEFT_TOP,
@@ -555,7 +561,7 @@ impl eframe::App for MacStatusApp {
     }
 }
 
-fn outlined_text(
+fn chip_text(
     painter: &egui::Painter,
     pos: Pos2,
     align: egui::Align2,
@@ -566,25 +572,28 @@ fn outlined_text(
     if text.is_empty() {
         return;
     }
-    const HALO: [(f32, f32); 8] = [
-        (-1.0, 0.0),
-        (1.0, 0.0),
-        (0.0, -1.0),
-        (0.0, 1.0),
-        (-1.0, -1.0),
-        (1.0, -1.0),
-        (-1.0, 1.0),
-        (1.0, 1.0),
-    ];
-    for (dx, dy) in HALO {
-        painter.text(
-            Pos2::new(pos.x + dx, pos.y + dy),
-            align,
-            text,
-            font.clone(),
-            TEXT_OUTLINE,
-        );
-    }
+    let galley = painter.layout_no_wrap(text.to_owned(), font.clone(), color);
+    let size = galley.size() + Vec2::new(8.0, 4.0);
+    let rect = align.anchor_rect(Rect::from_min_size(pos, size));
+    // Re-anchor: align.anchor_rect treats pos as min; for CENTER we need true align.
+    let rect = match (align.x(), align.y()) {
+        (egui::Align::Center, egui::Align::Center) => {
+            Rect::from_center_size(pos, size)
+        }
+        (egui::Align::RIGHT, egui::Align::Center) => Rect::from_min_max(
+            Pos2::new(pos.x - size.x, pos.y - size.y * 0.5),
+            Pos2::new(pos.x, pos.y + size.y * 0.5),
+        ),
+        (egui::Align::LEFT, egui::Align::TOP) => {
+            Rect::from_min_size(pos, size)
+        }
+        (egui::Align::LEFT, egui::Align::Center) => Rect::from_min_max(
+            Pos2::new(pos.x, pos.y - size.y * 0.5),
+            Pos2::new(pos.x + size.x, pos.y + size.y * 0.5),
+        ),
+        _ => rect,
+    };
+    painter.add(RectShape::filled(rect, Rounding::same(3.0), TEXT_CHIP));
     painter.text(pos, align, text, font, color);
 }
 
