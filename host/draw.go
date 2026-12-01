@@ -47,7 +47,8 @@ type panel struct {
 	inks     map[string][2]int // label, value color indices
 	picture  int
 	useLayer bool // BPIC layer 1 ready for ABOX / PS16
-	glassOK  bool
+	topGlass bool // top bar may use ABOX; dock is always solid (panel loses pixels with ABOX)
+	scroll   int
 	rng      *rand.Rand
 }
 
@@ -121,7 +122,7 @@ func (p *panel) setup() {
 	} else {
 		p.useLayer = true
 	}
-	p.paintGlass()
+	p.paintChrome()
 }
 
 func (p *panel) prepareInks() {
@@ -157,30 +158,23 @@ func rgb565(r, g, b int) int {
 	return ((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3)
 }
 
-// paintGlass draws semi-transparent liquid-glass bars (title + dock).
-// ABOX per: 0=clear … 31=opaque. ~10–14 reads as frosted glass.
-func (p *panel) paintGlass() {
-	p.glassOK = false
-	if !p.useLayer {
-		// Fallback: lighter frosted solid (no ABOX support).
-		_ = p.link.command(fmt.Sprintf("SCC(8,%d);", rgb565(60, 70, 82)))
-		_ = p.link.command("BOXF(0,0,399,34,8);")
-		_ = p.link.command("BOXF(6,156,393,234,8);")
-		return
+// paintChrome draws top/dock bars.
+// Dock MUST be solid — ABOX semi-transparent on this panel drops pixels.
+// Top may use ABOX without outline; never draw white BOX frames (hardware shows harsh edges).
+func (p *panel) paintChrome() {
+	p.topGlass = false
+	_ = p.link.command(fmt.Sprintf("SCC(8,%d);", rgb565(28, 34, 42)))
+	// Bottom load dock: always opaque solid.
+	_ = p.link.command("BOXF(6,156,393,234,8);")
+	if p.useLayer {
+		_ = p.link.command("SBC(8);")
+		if err := p.link.command("ABOX(1,0,0,399,34,12);"); err == nil {
+			p.topGlass = true
+			// no BOX outline — white frames look jagged on this screen
+			return
+		}
 	}
-	_ = p.link.command("SBC(8);")
-	if err := p.link.command("ABOX(1,0,0,399,34,12);"); err != nil {
-		_ = p.link.command("BOXF(0,0,399,34,8);")
-		_ = p.link.command("BOXF(6,156,393,234,8);")
-		return
-	}
-	if err := p.link.command("ABOX(1,6,156,393,234,10);"); err != nil {
-		_ = p.link.command("BOXF(6,156,393,234,8);")
-		return
-	}
-	_ = p.link.command("BOX(0,0,399,34,13);")
-	_ = p.link.command("BOX(6,156,393,234,13);")
-	p.glassOK = true
+	_ = p.link.command("BOXF(0,0,399,34,8);")
 }
 
 // showPicture switches wallpaper and rebuilds glass chrome.
@@ -188,12 +182,13 @@ func (p *panel) showPicture(id int) {
 	if id < 1 || id > 6 {
 		id = 1
 	}
-	if id == p.picture && (p.useLayer || p.glassOK) {
+	if id == p.picture && p.glyphs["bar"].text == "bar" {
 		return
 	}
 	p.picture = id
 	p.glyphs = map[string]glyph{}
 	p.rings = map[string]int{}
+	p.scroll = 0
 	p.prepareInks()
 	if p.useLayer {
 		if err := p.link.command(fmt.Sprintf("BPIC(1,0,0,%d);", id)); err != nil {
@@ -203,7 +198,7 @@ func (p *panel) showPicture(id int) {
 	} else {
 		_ = p.link.command(fmt.Sprintf("PIC(0,0,%d);", id))
 	}
-	p.paintGlass()
+	p.paintChrome()
 }
 
 func (p *panel) text(s string, x, y, color, size, bg int) {
@@ -239,7 +234,7 @@ func fit(s string, maxW, size int) string {
 	return s
 }
 
-func (p *panel) restore(x, y, w, h int, glass bool) {
+func (p *panel) restore(x, y, w, h int, onChrome bool) {
 	if w < 1 {
 		w = 1
 	}
@@ -247,13 +242,19 @@ func (p *panel) restore(x, y, w, h int, glass bool) {
 		h = 1
 	}
 	x2, y2 := x+w, y+h-1
-	// Prefer CPIC (exact wallpaper/glass pixels) over ABOX recomposite — avoids shimmer.
-	if err := p.link.command(fmt.Sprintf("CPIC(%d,%d,%d,%d,%d,%d,%d);", x, y, p.picture, x, y, w, h)); err == nil {
+	if onChrome {
+		// Top may be ABOX glass; dock/top fallback are solid 8 (never leave holes).
+		if p.topGlass && y2 <= 34 {
+			_ = p.link.command("SBC(8);")
+			if err := p.link.command(fmt.Sprintf("ABOX(1,%d,%d,%d,%d,12);", x, y, x2, y2)); err == nil {
+				return
+			}
+		}
+		_ = p.link.command(fmt.Sprintf("BOXF(%d,%d,%d,%d,8);", x, y, x2, y2))
 		return
 	}
-	if glass && p.glassOK {
-		_ = p.link.command("SBC(8);")
-		_ = p.link.command(fmt.Sprintf("ABOX(1,%d,%d,%d,%d,10);", x, y, x2, y2))
+	// Caption over wallpaper: restore pic pixels when possible.
+	if err := p.link.command(fmt.Sprintf("CPIC(%d,%d,%d,%d,%d,%d,%d);", x, y, p.picture, x, y, w, h)); err == nil {
 		return
 	}
 	_ = p.link.command(fmt.Sprintf("BOXF(%d,%d,%d,%d,9);", x, y, x2, y2))
@@ -279,7 +280,8 @@ func (p *panel) put(id, value string, x, y, maxW, color, size, bg int, glass boo
 		p.restore(prev.x, prev.y, cw, prev.h, prev.glass)
 	}
 	if shown != "" {
-		if p.useLayer && (glass || bg == 9) {
+		// Transparent PS16 only for wallpaper captions (bg 9). Chrome/dock use solid SBC.
+		if p.useLayer && bg == 9 && !glass {
 			p.ptext(shown, x, y, color)
 		} else {
 			p.text(shown, x, y, color, size, bg)
@@ -377,17 +379,43 @@ func (p *panel) ring(id string, cx, cy, radius int, percent float64, color int, 
 	_ = label // caption colored by draw() with metric label ink
 }
 
+func (p *panel) marquee(value string, x, y, maxW, color, size, bg int) {
+	if maxW <= 16 {
+		return
+	}
+	source := value
+	if source == "" {
+		source = " "
+	}
+	source += "    "
+	runes := []rune(source)
+	if len(runes) == 0 {
+		return
+	}
+	p.scroll = (p.scroll + 1) % len(runes)
+	shown := ""
+	used := 0
+	index := p.scroll
+	for used < maxW {
+		ch := string(runes[index%len(runes)])
+		dw := width(ch, size)
+		if used+dw > maxW {
+			break
+		}
+		shown += ch
+		used += dw
+		index++
+		if index-p.scroll > len(runes) {
+			break
+		}
+	}
+	_ = p.link.command(fmt.Sprintf("BOXF(%d,%d,%d,%d,%d);", x, y, x+maxW, y+size-1, bg))
+	p.text(shown, x, y, color, size, bg)
+}
+
 func (p *panel) draw(s sample, gauges, texts []string) {
 	if _, ok := p.glyphs["bar"]; !ok {
-		if !p.glassOK && !p.useLayer {
-			p.paintGlass()
-		} else if p.useLayer && !p.glassOK {
-			p.paintGlass()
-		} else if p.glassOK {
-			// already painted in setup
-		} else {
-			p.paintGlass()
-		}
+		p.paintChrome()
 		p.glyphs["bar"] = glyph{w: 400, h: 34, text: "bar", bg: 8, glass: true}
 		p.glyphs["dock"] = glyph{w: 388, h: 78, text: "dock", bg: 8, glass: true}
 	}
@@ -395,8 +423,26 @@ func (p *panel) draw(s sample, gauges, texts []string) {
 	if len(p.inks) == 0 {
 		p.prepareInks()
 	}
-	p.put("host", s.host, 8, 8, 160, p.ink("host", false), 16, 8, true)
-	p.put("hdmi", "HDMI", 320, 8, 70, p.ink("hdmi", false), 16, 8, true)
+
+	// Top bar: host | scrolling hardware | HDMI  (Mac SerialPanel layout)
+	host := s.host
+	hdmi := "HDMI"
+	hdmiW := width(hdmi, 16)
+	if hdmiW < 40 {
+		hdmiW = 40
+	}
+	hdmiX := 390 - hdmiW
+	p.put("host", host, 8, 8, 150, p.ink("host", false), 16, 8, true)
+	hostW := 0
+	if host != "" {
+		hostW = width(fit(host, 150, 16), 16)
+	}
+	marqueeX := 8 + hostW + 12
+	marqueeW := hdmiX - marqueeX - 12
+	if marqueeW > 16 {
+		p.marquee(s.hardware, marqueeX, 10, marqueeW, p.ink("host", true), 12, 8)
+	}
+	p.put("hdmi", hdmi, hdmiX, 8, hdmiW+4, p.ink("hdmi", false), 16, 8, true)
 
 	ringAccents := []int{3, 4, 5, 6, 7}
 	centers := gaugeCenters(len(gauges))
@@ -405,16 +451,15 @@ func (p *panel) draw(s sample, gauges, texts []string) {
 		key := gauges[i]
 		pct, label := valueOf(key, s)
 		arc := ringAccents[i%len(ringAccents)]
-		// Prefer metric ink for arc + caption + center % so each gauge is a random color.
 		if c := p.ink(key, false); c >= 20 {
 			arc = c
 		}
 		p.ring("g"+itoa(i), centers[i], 88, radius, pct, arc, titleOf(key), label)
-		// Re-put caption with label ink (ring used arc color for both).
 		capY := 88 + radius + 4
 		p.put("g"+itoa(i)+"c", titleOf(key), centers[i]-width(titleOf(key), 12)/2, capY, 48, p.ink(key, true), 12, 9, false)
 	}
 
+	// Bottom dock texts sit on solid chrome (not semi-transparent).
 	columns := []int{14, 206}
 	row := 0
 	for _, key := range texts {

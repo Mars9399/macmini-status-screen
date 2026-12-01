@@ -12,12 +12,11 @@ const PANEL_H: f32 = 240.0;
 const SCALE: f32 = 2.0;
 const GAUGE_CENTERS: [f32; 5] = [52.0, 126.0, 200.0, 274.0, 348.0];
 const CHROME_SOLID: Color32 = Color32::from_rgb(28, 34, 42);
-fn glass_fill() -> Color32 {
-    Color32::from_rgba_unmultiplied(28, 34, 42, 140)
+fn top_bar_fill() -> Color32 {
+    // Soft top bar (no white outline). Dock stays fully opaque on hardware.
+    Color32::from_rgba_unmultiplied(28, 34, 42, 200)
 }
-fn glass_edge() -> Color32 {
-    Color32::from_rgba_unmultiplied(255, 255, 255, 55)
-}
+const DOCK_FILL: Color32 = Color32::from_rgb(28, 34, 42);
 const TRACK: Color32 = Color32::from_rgb(42, 52, 63);
 
 /// Mac SerialPanel bright inks — readable random colors on dark glass.
@@ -59,6 +58,7 @@ pub struct MacStatusApp {
     pic_dir: PathBuf,
     /// key -> (label_color, value_color)
     inks: HashMap<String, (Color32, Color32)>,
+    marquee_scroll: usize,
 }
 
 impl MacStatusApp {
@@ -84,6 +84,7 @@ impl MacStatusApp {
             last_tick: Instant::now() - Duration::from_secs(2),
             last_wall: Instant::now(),
             inks: HashMap::new(),
+            marquee_scroll: 0,
         };
         app.reshuffle_inks();
         app.ensure_wallpaper(&cc.egui_ctx);
@@ -276,10 +277,9 @@ impl MacStatusApp {
         let origin = rect.min;
         let map = |x: f32, y: f32| Pos2::new(origin.x + x * sc, origin.y + y * sc);
 
-        // title bar — liquid glass (semi-transparent)
+        // title bar — soft fill, no white outline (hardware shows jagged BOX frames)
         let top = Rect::from_min_max(map(0.0, 0.0), map(PANEL_W, 34.0));
-        painter.add(RectShape::filled(top, Rounding::ZERO, glass_fill()));
-        painter.add(RectShape::stroke(top, Rounding::ZERO, Stroke::new(1.0_f32, glass_edge())));
+        painter.add(RectShape::filled(top, Rounding::ZERO, top_bar_fill()));
         let host = if self.prefs.style("host") != ShowAs::Off {
             self.sample.host.as_str()
         } else {
@@ -292,13 +292,28 @@ impl MacStatusApp {
             egui::FontId::proportional(14.0),
             self.ink("host", false),
         );
+        let hdmi = "HDMI";
         painter.text(
             map(PANEL_W - 8.0, 17.0),
             egui::Align2::RIGHT_CENTER,
-            "HDMI",
+            hdmi,
             egui::FontId::proportional(14.0),
             self.ink("hdmi", false),
         );
+        // Scrolling hardware info between host and HDMI (Mac marquee)
+        let host_w = host.chars().count() as f32 * 8.0;
+        let marquee_x = 8.0 + host_w + 12.0;
+        let marquee_w = PANEL_W - 8.0 - 48.0 - marquee_x;
+        if marquee_w > 40.0 {
+            let shown = marquee_slice(&self.sample.hardware, self.marquee_scroll, 28);
+            painter.text(
+                map(marquee_x, 17.0),
+                egui::Align2::LEFT_CENTER,
+                shown,
+                egui::FontId::proportional(12.0),
+                self.ink("host", true),
+            );
+        }
 
         let (gauges, texts) = self.prefs.gauges_and_texts();
         let centers = gauge_centers(gauges.len());
@@ -334,16 +349,9 @@ impl MacStatusApp {
             );
         }
 
-        // bottom dock — liquid glass
+        // bottom dock — opaque solid (semi-transparent ABOX drops pixels on panel)
         let dock = Rect::from_min_max(map(6.0, 156.0), map(393.0, 234.0));
-        let dock_round = Rounding {
-            nw: 10.0,
-            ne: 10.0,
-            sw: 10.0,
-            se: 10.0,
-        };
-        painter.add(RectShape::filled(dock, dock_round, glass_fill()));
-        painter.add(RectShape::stroke(dock, dock_round, Stroke::new(1.0_f32, glass_edge())));
+        painter.add(RectShape::filled(dock, Rounding::ZERO, DOCK_FILL));
         let texts: Vec<_> = texts.into_iter().filter(|t| *t != "host").collect();
         let columns = [14.0_f32, 206.0];
         for (row, key) in texts.iter().enumerate() {
@@ -482,6 +490,8 @@ impl eframe::App for MacStatusApp {
         if self.last_tick.elapsed() >= Duration::from_millis(1000) {
             self.sample = self.sampler.tick();
             self.last_tick = Instant::now();
+            let hw_len = self.sample.hardware.chars().count().max(1);
+            self.marquee_scroll = (self.marquee_scroll + 1) % hw_len;
             if self.display_on && !self.engine.is_running() {
                 self.display_on = false;
             }
@@ -526,6 +536,21 @@ impl eframe::App for MacStatusApp {
         self.engine.stop();
         self.prefs.save(&self.prefs_path);
     }
+}
+
+fn marquee_slice(value: &str, scroll: usize, max_chars: usize) -> String {
+    let chars: Vec<char> = if value.is_empty() {
+        vec![' ']
+    } else {
+        format!("{value}    ").chars().collect()
+    };
+    let n = chars.len();
+    let start = scroll % n;
+    let mut out = String::new();
+    for i in 0..max_chars {
+        out.push(chars[(start + i) % n]);
+    }
+    out
 }
 
 fn gauge_centers(count: usize) -> Vec<f32> {

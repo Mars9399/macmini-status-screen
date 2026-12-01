@@ -26,6 +26,7 @@ pub struct Sample {
     pub cores: String,
     pub top: String,
     pub battery_text: String,
+    pub hardware: String,
 }
 
 pub struct Sampler {
@@ -145,6 +146,13 @@ impl Sampler {
 
         s.battery = 0.0;
         s.battery_text = "无".into();
+        s.hardware = format!(
+            "{}  ·  {}核  ·  {}  ·  磁盘 {:.0}%",
+            s.model,
+            s.cores,
+            s.mem_text,
+            s.disk
+        );
         s
     }
 }

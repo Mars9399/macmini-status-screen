@@ -53,7 +53,7 @@ func collect() sample {
 	}
 	prevAt = now
 	s.pressure = "n/a"
-	s.hardware = s.cores + "  " + s.memText
+	s.hardware = strings.TrimSpace(s.model + "  ·  " + s.cores + "核  ·  " + s.memText)
 	return s
 }
 

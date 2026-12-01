@@ -46,7 +46,12 @@ func collect() sample {
 	s.topText = ""
 	s.battery = 0
 	s.batText = "无"
-	s.hardware = s.cores + "  " + s.memText
+	s.hardware = strings.TrimSpace(strings.Join([]string{
+		s.model,
+		s.cores + "核",
+		s.memText,
+		"磁盘 " + formatPct(s.disk),
+	}, "  ·  "))
 	// EMA dampens ring step chatter that caused visible redraw flashes.
 	s.cpu, s.memory, s.disk, s.netPct, s.swap = smoothPercents(rawCPU, rawMem, rawDisk, rawNet, 0)
 	s.loadText = formatPct(s.cpu)
