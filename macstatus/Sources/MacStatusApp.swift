@@ -226,11 +226,12 @@ struct DesktopView: View {
                     .foregroundStyle(.secondary)
             }
             .font(.system(size: 11))
+            .shadow(color: .black.opacity(0.55), radius: 1.5, y: 1)
             Spacer(minLength: 0)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
-        .background(.ultraThinMaterial)
+        .background(.clear)
     }
 
     private func mini(_ pct: Double, _ title: String, _ color: Color) -> some View {

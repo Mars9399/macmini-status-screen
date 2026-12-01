@@ -8,6 +8,8 @@
   <string>Mac mini 状态副屏</string>
   <key>CFBundleExecutable</key>
   <string>MacStatus</string>
+  <key>CFBundleIconFile</key>
+  <string>AppIcon</string>
   <key>CFBundleIdentifier</key>
   <string>local.macmini.status</string>
   <key>CFBundleInfoDictionaryVersion</key>

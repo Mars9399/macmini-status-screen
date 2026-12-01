@@ -4,6 +4,13 @@ import Foundation
 /// Draws the 400×240 panel. Text uses DS12/DS16 with SBC set to the surface
 /// color, so glyphs blend in instead of LABL painting an opaque box.
 final class SerialPanel {
+    private static let ringSteps = 48
+    private static let ringCell = 68
+    private static let ringFrames = 9
+    /// Fixed slots match the flashed ICON sheets: row = slot, column = load frame.
+    private static let ringSlots: [(Metric, Int)] = [
+        (.cpu, 52), (.gpu, 126), (.memory, 200), (.disk, 274), (.net, 348),
+    ]
     private let queue = DispatchQueue(label: "macstatus.serial")
     private var fd: Int32 = -1
     private var port: String?
@@ -14,6 +21,8 @@ final class SerialPanel {
     private var ready = false
     private var scroll = 0
     private var picture = 1
+    private var useLayer = false
+    private var ringIcons = true
     private var glyphs: [String: Glyph] = [:]
     private var inks: [String: (label: Int, value: Int)] = [:]
 
@@ -43,14 +52,13 @@ final class SerialPanel {
                 return
             }
             self.port = path
-            self.rings.removeAll()
-            self.ready = false
+            self.resetCanvasLocked()
             self.fails = 0
             self.lastError = ""
             self.setup()
             self.ready = true
-            self.applyTheme(self.theme, clear: true)
-            self.go("PIC(0,0,\(self.picture));")
+            self.applyTheme(self.theme, clear: false)
+            self.showWallpaperLocked()
             if let snap = self.lastSnap {
                 self.draw(snap)
             }
@@ -64,9 +72,9 @@ final class SerialPanel {
                 return
             }
             self.picture = id
-            self.go("PIC(0,0,\(id));")
             self.rings.removeAll()
             self.glyphs.removeAll()
+            self.showWallpaperLocked()
             if let snap = self.lastSnap {
                 self.draw(snap)
             }
@@ -92,8 +100,9 @@ final class SerialPanel {
                 self.rings.removeAll()
                 self.glyphs.removeAll()
                 self.inks.removeAll()
-                self.applyTheme(theme, clear: true)
+                self.applyTheme(theme, clear: false)
                 self.prepareInks()
+                self.showWallpaperLocked()
             }
             self.draw(snap)
             self.frames += 1
@@ -132,7 +141,18 @@ final class SerialPanel {
         if fd >= 0 { close(fd) }
         fd = -1
         port = nil
+        resetCanvasLocked()
+    }
+
+    /// Drop cached glyphs. The panel is blank after CLS/BPIC, so the next draw must paint everything.
+    private func resetCanvasLocked() {
         rings.removeAll()
+        glyphs.removeAll()
+        inks.removeAll()
+        scroll = 0
+        useLayer = false
+        ringIcons = true
+        ready = false
     }
 
     private func openPort(_ path: String) -> Int32 {
@@ -158,15 +178,43 @@ final class SerialPanel {
         return fd
     }
 
-    private func go(_ cmd: String) {
-        guard fd >= 0 else { return }
+    @discardableResult
+    private func go(_ cmd: String) -> Bool {
+        guard fd >= 0 else { return false }
         let enc = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)))
         var data = cmd.data(using: enc) ?? Data(cmd.utf8)
         data.append(contentsOf: [0x0d, 0x0a])
         data.withUnsafeBytes { buf in
             if let base = buf.baseAddress { _ = Darwin.write(fd, base, buf.count) }
         }
-        if !readOK() { fails += 1 }
+        let ok = readOK()
+        if !ok { fails += 1 }
+        return ok
+    }
+
+    /// Wallpaper covers the lower text area. No CLS/BOXF color fill there.
+    private func showWallpaperLocked() {
+        if go("BPIC(1,0,0,\(picture));") {
+            useLayer = true
+        } else {
+            useLayer = false
+            go("PIC(0,0,\(picture));")
+        }
+    }
+
+    /// Put the wallpaper pixels back under a changed glyph. Never paint color 9.
+    private func restoreWallpaper(x: Int, y: Int, w: Int, h: Int) {
+        let width = max(1, w)
+        let height = max(1, h)
+        if useLayer, go("CPIC(\(x),\(y),\(picture),\(x),\(y),\(width),\(height));") {
+            return
+        }
+    }
+
+    private func ptext(_ value: String, x: Int, y: Int, color: Int, size: Int) {
+        let clean = value.replacingOccurrences(of: "'", with: "").prefix(24)
+        let op = size <= 12 ? "PS12" : "PS16"
+        go("\(op)(1,\(x),\(y),'\(clean)',\(color),0,0);")
     }
 
     private func readOK() -> Bool {
@@ -223,18 +271,28 @@ final class SerialPanel {
     }
 
     /// Redraw one string only when it changed, clearing just its previous pixels.
-    private func put(_ id: String, _ value: String, x: Int, y: Int, maxW: Int, color: Int, size: Int, bg: Int) {
+    private func put(_ id: String, _ value: String, x: Int, y: Int, maxW: Int, color: Int, size: Int, bg: Int, transparent: Bool = false) {
         let shown = fit(value, maxW, size)
-        let w = max(1, width(shown, size: size))
-        let next = Glyph(x: x, y: y, w: w, h: size, text: shown, color: color, bg: bg, size: size)
-        if let prev = glyphs[id], prev.text == shown, prev.color == color, prev.x == x, prev.y == y, prev.bg == bg {
+        let drawn = max(1, width(shown, size: size))
+        let field = max(drawn, maxW)
+        let next = Glyph(x: x, y: y, w: field, h: size, text: shown, color: color, bg: bg, size: size)
+        if let prev = glyphs[id], prev.text == shown, prev.color == color, prev.x == x, prev.y == y, prev.bg == bg, prev.w == field {
             return
         }
         if let prev = glyphs[id] {
-            go("BOXF(\(prev.x),\(prev.y),\(prev.x + max(prev.w, w)),\(prev.y + prev.h - 1),\(prev.bg));")
+            let clearW = max(prev.w, field)
+            if transparent {
+                restoreWallpaper(x: min(prev.x, x), y: prev.y, w: clearW + abs(prev.x - x), h: max(prev.h, size))
+            } else {
+                go("BOXF(\(prev.x),\(prev.y),\(prev.x + clearW),\(prev.y + prev.h - 1),\(prev.bg));")
+            }
         }
         if !shown.isEmpty {
-            text(shown, x: x, y: y, color: color, size: size, bg: bg)
+            if transparent && useLayer {
+                ptext(shown, x: x, y: y, color: color, size: size)
+            } else {
+                text(shown, x: x, y: y, color: color, size: size, bg: bg)
+            }
         }
         glyphs[id] = next
     }
@@ -278,35 +336,38 @@ final class SerialPanel {
         marquee(snap.hardwareLine, x: marqueeX, y: 10, maxW: marqueeW, color: ink(snap.hardwareLine, label: false), size: 12, bg: 8)
         put("hdmi", hdmi, x: hdmiX, y: 8, maxW: hdmiW + 4, color: snap.hdmi ? 5 : ink("hdmi", label: true), size: 16, bg: 8)
 
-        let gauges = gaugeItems(snap)
         let cursor = 168
-        if !gauges.isEmpty {
-            let radius = 32
-            let cy = 88
-            let holes = gaugeHoles(gauges.count)
-            for (index, gauge) in gauges.enumerated() where index < holes.count {
-                let cx = holes[index]
-                ring(gauge.key, cx: cx, cy: cy, radius: radius, color: gauge.color, pct: gauge.pct)
-                put("cap-\(gauge.key)", gauge.title, x: cx - 32, y: cy + radius + 4, maxW: 64, color: ink(gauge.key, label: true), size: 12, bg: 9)
+        let cy = 88
+        let accents = [3, 7, 4, 5, 6]
+        for (row, slot) in Self.ringSlots.enumerated() where prefs.style(for: slot.0) == .gauge {
+            let pct = percent(slot.0, snap)
+            let key = slot.0.rawValue
+            if ringIcons, showRingIcon(key: key, row: row, cx: slot.1, cy: cy, pct: pct) {
+                // The flashed cell already contains the antialiased arc and the percent.
+            } else {
+                ring(key, cx: slot.1, cy: cy, radius: 32, color: accents[row], pct: pct)
             }
+            put("cap-\(key)", slot.0.title, x: slot.1 - 32, y: cy + 36, maxW: 64, color: ink(key, label: true), size: 12, bg: 9)
         }
 
         let rows = textItems(snap)
-        let rowH = 18
-        let maxRows = max(0, (234 - cursor) / rowH)
-        let colW = 188
-        for (index, row) in rows.prefix(maxRows * 2).enumerated() {
-            let col = index % 2
-            let line = index / 2
-            let x = col == 0 ? 8 : 204
+        let font = 16
+        let rowH = 22
+        let labelLane = 64
+        let gap = 8
+        let columns = [(x: 8, w: 188), (x: 208, w: 184)]
+        let maxRows = max(0, (236 - cursor) / rowH)
+        for (index, row) in rows.prefix(maxRows * columns.count).enumerated() {
+            let column = columns[index % columns.count]
+            let line = index / columns.count
+            let x = column.x
             let y = cursor + line * rowH
-            let label = fit(row.0, 72, 12)
-            let labelW = width(label, size: 12)
-            let valueX = x + labelW + 6
-            let valueW = x + colW - valueX
+            let label = fit(row.0, labelLane, font)
+            let valueX = x + labelLane + gap
+            let valueW = max(24, column.w - labelLane - gap)
             let id = "t\(index)"
-            put("l\(id)", label, x: x, y: y, maxW: 72, color: ink(row.0, label: true), size: 12, bg: 9)
-            put("v\(id)", row.1, x: valueX, y: y, maxW: max(20, valueW), color: ink(row.0, label: false), size: 12, bg: 9)
+            put("l\(id)", label, x: x, y: y, maxW: labelLane, color: ink(row.0, label: true), size: font, bg: 9, transparent: true)
+            put("v\(id)", row.1, x: valueX, y: y, maxW: valueW, color: ink(row.0, label: false), size: font, bg: 9, transparent: true)
         }
     }
 
@@ -397,37 +458,65 @@ final class SerialPanel {
         return String(name.prefix(8))
     }
 
+    /// One ICON replaces the whole ring. Returns false when the sheet is not in flash yet.
+    private func showRingIcon(key: String, row: Int, cx: Int, cy: Int, pct: Double) -> Bool {
+        let clamped = min(100, max(0, pct))
+        var frame = Int((clamped / 100 * Double(Self.ringFrames - 1)).rounded())
+        frame = min(Self.ringFrames - 1, max(0, frame))
+        if rings[key] == frame { return true }
+        let origin = Self.ringCell / 2
+        let index = row * Self.ringFrames + frame
+        let pic = 6 + picture
+        if go("ICON(\(cx - origin),\(cy - origin),\(pic),\(Self.ringFrames),\(Self.ringSlots.count),\(index));") {
+            rings[key] = frame
+            glyphs["gv-\(key)"] = nil
+            return true
+        }
+        ringIcons = false
+        rings[key] = nil
+        return false
+    }
+
+    private func ringDot(_ cx: Int, _ cy: Int, _ radius: Int, _ stroke: Int, _ step: Int, _ color: Int) {
+        let mid = Double(radius) - Double(stroke) / 2
+        let ang = -Double.pi / 2 + (Double(step) + 0.5) * (2 * Double.pi / Double(Self.ringSteps))
+        let x = Int((Double(cx) + mid * cos(ang)).rounded())
+        let y = Int((Double(cy) + mid * sin(ang)).rounded())
+        go("CIRF(\(x),\(y),3,\(color));")
+    }
+
+    /// First paint builds the disc once. Later updates only add or erase arc dots, so the ring does not flash.
     private func ring(_ key: String, cx: Int, cy: Int, radius: Int, color: Int, pct: Double) {
         let clamped = min(100, max(0, pct))
-        let bucket = Int((clamped / 5).rounded())
         let label = String(format: "%.0f%%", clamped)
-        let widthStroke = 6
-        let inner = radius - widthStroke - 2
-        if rings[key] != bucket {
-            rings[key] = bucket
-            go("CIRF(\(cx),\(cy),\(radius + 2),9);")
-            for i in 0..<widthStroke {
-                let rr = radius - i
-                if rr > 0 { go("CIR(\(cx),\(cy),\(rr),11);") }
-            }
-            let steps = max(clamped >= 1 ? 1 : 0, Int((360 * clamped / 100 / 6).rounded()))
+        let stroke = 6
+        let inner = radius - stroke - 2
+        var steps = Int((Double(Self.ringSteps) * clamped / 100).rounded())
+        if clamped >= 1 && steps < 1 { steps = 1 }
+        if steps > Self.ringSteps { steps = Self.ringSteps }
+        if rings[key] == nil {
+            go("CIRF(\(cx),\(cy),\(radius),11);")
+            if inner > 6 { go("CIRF(\(cx),\(cy),\(inner),8);") }
             if steps > 0 {
-                let mid = Double(radius) - Double(widthStroke) / 2
-                for n in 0..<steps {
-                    let ang = -Double.pi / 2 + (Double(n) + 0.5) * (2 * Double.pi * (clamped / 100) / Double(steps))
-                    let x = Int((Double(cx) + mid * cos(ang)).rounded())
-                    let y = Int((Double(cy) + mid * sin(ang)).rounded())
-                    go("CIRF(\(x),\(y),3,\(color));")
-                }
+                for n in 0..<steps { ringDot(cx, cy, radius, stroke, n, color) }
             }
             if inner > 6 { go("CIRF(\(cx),\(cy),\(inner),8);") }
-            glyphs["gv-\(key)"] = nil
+            rings[key] = steps
+        } else if let prev = rings[key], steps > prev {
+            for n in prev..<steps { ringDot(cx, cy, radius, stroke, n, color) }
+            rings[key] = steps
+        } else if let prev = rings[key], steps < prev {
+            for n in steps..<prev { ringDot(cx, cy, radius, stroke, n, 11) }
+            rings[key] = steps
         }
-        if glyphs["gv-\(key)"]?.text != label {
-            if inner > 6 { go("CIRF(\(cx),\(cy),\(inner),8);") }
+        let id = "gv-\(key)"
+        if glyphs[id]?.text != label {
+            if let prev = glyphs[id] {
+                go("BOXF(\(prev.x),\(prev.y),\(prev.x + prev.w),\(prev.y + prev.h - 1),8);")
+            }
             let tx = cx - width(label, size: 12) / 2
             text(label, x: tx, y: cy - 6, color: 1, size: 12, bg: 8)
-            glyphs["gv-\(key)"] = Glyph(x: tx, y: cy - 6, w: width(label, size: 12), h: 12, text: label, color: 1, bg: 8, size: 12)
+            glyphs[id] = Glyph(x: tx, y: cy - 6, w: width(label, size: 12), h: 12, text: label, color: 1, bg: 8, size: 12)
         }
     }
 
