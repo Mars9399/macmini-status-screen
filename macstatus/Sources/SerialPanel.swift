@@ -7,9 +7,10 @@ final class SerialPanel {
     private static let ringSteps = 48
     private static let ringCell = 68
     private static let ringFrames = 9
-    /// Fixed slots match the flashed ICON sheets: row = slot, column = load frame.
-    private static let ringSlots: [(Metric, Int)] = [
-        (.cpu, 52), (.gpu, 126), (.memory, 200), (.disk, 274), (.net, 348),
+    /// Flashed ICON sheet rows (column = load frame). Only these five have antialiased art.
+    private static let ringIconRows = 5
+    private static let ringIconRow: [Metric: Int] = [
+        .cpu: 0, .gpu: 1, .memory: 2, .disk: 3, .net: 4,
     ]
     private let queue = DispatchQueue(label: "macstatus.serial")
     private var fd: Int32 = -1
@@ -338,16 +339,18 @@ final class SerialPanel {
 
         let cursor = 168
         let cy = 88
-        let accents = [3, 7, 4, 5, 6]
-        for (row, slot) in Self.ringSlots.enumerated() where prefs.style(for: slot.0) == .gauge {
-            let pct = percent(slot.0, snap)
-            let key = slot.0.rawValue
-            if ringIcons, showRingIcon(key: key, row: row, cx: slot.1, cy: cy, pct: pct) {
+        let gauges = gaugeItems(snap)
+        let holes = gaugeHoles(gauges.count)
+        for (index, item) in gauges.enumerated() {
+            let cx = holes[index]
+            let metric = Metric(rawValue: item.key)
+            let iconRow = metric.flatMap { Self.ringIconRow[$0] }
+            if let iconRow, ringIcons, showRingIcon(key: item.key, row: iconRow, cx: cx, cy: cy, pct: item.pct) {
                 // The flashed cell already contains the antialiased arc and the percent.
             } else {
-                ring(key, cx: slot.1, cy: cy, radius: 32, color: accents[row], pct: pct)
+                ring(item.key, cx: cx, cy: cy, radius: 32, color: item.color, pct: item.pct)
             }
-            put("cap-\(key)", slot.0.title, x: slot.1 - 32, y: cy + 36, maxW: 64, color: ink(key, label: true), size: 12, bg: 9)
+            put("cap-\(item.key)", item.title, x: cx - 32, y: cy + 36, maxW: 64, color: ink(item.key, label: true), size: 12, bg: 9)
         }
 
         let rows = textItems(snap)
@@ -467,7 +470,7 @@ final class SerialPanel {
         let origin = Self.ringCell / 2
         let index = row * Self.ringFrames + frame
         let pic = 6 + picture
-        if go("ICON(\(cx - origin),\(cy - origin),\(pic),\(Self.ringFrames),\(Self.ringSlots.count),\(index));") {
+        if go("ICON(\(cx - origin),\(cy - origin),\(pic),\(Self.ringFrames),\(Self.ringIconRows),\(index));") {
             rings[key] = frame
             glyphs["gv-\(key)"] = nil
             return true

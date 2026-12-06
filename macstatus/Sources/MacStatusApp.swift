@@ -85,16 +85,22 @@ final class AppModel: ObservableObject {
     func setStyle(_ metric: Metric, _ style: ShowAs) {
         var next = style
         if next == .gauge && !metric.canGauge { next = .text }
-        prefs.mode[metric] = next
+        var updated = prefs
+        updated.mode[metric] = next
         if next == .gauge {
-            var gauges = Metric.allCases.filter { prefs.style(for: $0) == .gauge }
+            var gauges = Metric.allCases.filter { updated.style(for: $0) == .gauge }
             while gauges.count > ScreenPrefs.gaugeLimit {
                 guard let drop = gauges.first(where: { $0 != metric }) else { break }
-                prefs.mode[drop] = .text
+                updated.mode[drop] = .text
                 gauges.removeAll { $0 == drop }
             }
         }
+        prefs = updated
         prefs.save()
+        // Apply layout immediately so rings/text match the new 副屏项目 choice.
+        if displayOn && !port.isEmpty {
+            panel.push(snap, prefs: prefs, theme: theme)
+        }
     }
 
     func setDynamicBackground(_ on: Bool) {
@@ -257,7 +263,7 @@ struct DisplayOptions: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 8) {
                 Text("副屏项目").font(.headline)
-                Text("圆环固定 5 个。第 6 个仪表会自动改成文字。")
+                Text("圆环最多 5 个，可切换哪些项目显示为仪表；第 6 个会自动改成文字。改完后副屏立即刷新。")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                 ForEach(Metric.allCases) { metric in
