@@ -7,11 +7,9 @@ final class SerialPanel {
     private static let ringSteps = 48
     private static let ringCell = 68
     private static let ringFrames = 9
-    /// Flashed ICON sheet rows (column = load frame). Only these five have antialiased art.
+    /// Flashed ICON sheets (pic 7–12) are cropped per fixed slot X. Row must match that hole.
+    private static let ringSlotXs = [52, 126, 200, 274, 348]
     private static let ringIconRows = 5
-    private static let ringIconRow: [Metric: Int] = [
-        .cpu: 0, .gpu: 1, .memory: 2, .disk: 3, .net: 4,
-    ]
     private let queue = DispatchQueue(label: "macstatus.serial")
     private var fd: Int32 = -1
     private var port: String?
@@ -101,6 +99,7 @@ final class SerialPanel {
                 self.rings.removeAll()
                 self.glyphs.removeAll()
                 self.inks.removeAll()
+                self.ringIcons = true
                 self.applyTheme(theme, clear: false)
                 self.prepareInks()
                 self.showWallpaperLocked()
@@ -343,13 +342,10 @@ final class SerialPanel {
         let holes = gaugeHoles(gauges.count)
         for (index, item) in gauges.enumerated() {
             let cx = holes[index]
-            let metric = Metric(rawValue: item.key)
-            let iconRow = metric.flatMap { Self.ringIconRow[$0] }
-            if let iconRow, ringIcons, showRingIcon(key: item.key, row: iconRow, cx: cx, cy: cy, pct: item.pct) {
-                // The flashed cell already contains the antialiased arc and the percent.
-            } else {
-                ring(item.key, cx: cx, cy: cy, radius: 32, color: item.color, pct: item.pct)
-            }
+            // Sheet rows were cropped at ringSlotXs; ICON row must follow the hole, not the metric.
+            guard let iconRow = Self.ringSlotXs.firstIndex(of: cx) else { continue }
+            // Always prefer flashed antialiased ICON rings (pic 7–12). No vector CIRF fallback.
+            _ = showRingIcon(key: item.key, row: iconRow, cx: cx, cy: cy, pct: item.pct)
             put("cap-\(item.key)", item.title, x: cx - 32, y: cy + 36, maxW: 64, color: ink(item.key, label: true), size: 12, bg: 9)
         }
 
@@ -383,7 +379,7 @@ final class SerialPanel {
     }
 
     private func gaugeHoles(_ count: Int) -> [Int] {
-        let all = [52, 126, 200, 274, 348]
+        let all = Self.ringSlotXs
         switch min(max(count, 1), all.count) {
         case 1: return [all[2]]
         case 2: return [all[1], all[3]]
@@ -462,21 +458,24 @@ final class SerialPanel {
     }
 
     /// One ICON replaces the whole ring. Returns false when the sheet is not in flash yet.
+    /// Cache key includes hole X so a metric that moves after 副屏项目切换 is redrawn.
     private func showRingIcon(key: String, row: Int, cx: Int, cy: Int, pct: Double) -> Bool {
         let clamped = min(100, max(0, pct))
         var frame = Int((clamped / 100 * Double(Self.ringFrames - 1)).rounded())
         frame = min(Self.ringFrames - 1, max(0, frame))
-        if rings[key] == frame { return true }
+        let cacheKey = "\(key)@\(cx)"
+        if rings[cacheKey] == frame { return true }
         let origin = Self.ringCell / 2
         let index = row * Self.ringFrames + frame
         let pic = 6 + picture
         if go("ICON(\(cx - origin),\(cy - origin),\(pic),\(Self.ringFrames),\(Self.ringIconRows),\(index));") {
-            rings[key] = frame
+            rings[cacheKey] = frame
             glyphs["gv-\(key)"] = nil
+            ringIcons = true
             return true
         }
-        ringIcons = false
-        rings[key] = nil
+        // Keep retrying ICON on later frames; never fall back to vector CIRF rings.
+        rings[cacheKey] = nil
         return false
     }
 
