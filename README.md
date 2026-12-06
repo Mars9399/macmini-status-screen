@@ -1,0 +1,185 @@
+# macmini-status-screen
+
+Mars Xu 的 Mac mini 状态副屏项目：主机通过 **USART 串口** 驱动 SmartLCD（约 400×240）显示 CPU / GPU / 内存 / 磁盘 / 网络等指标。
+
+本仓库同时包含：
+
+| 组件 | 路径 | 说明 |
+| --- | --- | --- |
+| Mac 宿主（Swift） | `macstatus/Sources/`（入口 `MacStatusApp.swift`、串口 `SerialPanel.swift`） | 主用 Mac 端；产出 `MacStatus.app` |
+| Windows GUI（Rust / egui） | `windows-gui/`（包名 `macstatus-windows`） | 主窗口镜像面板，设定页对齐 Mac |
+| Windows / Linux 引擎（Go） | `host/`（模块 `usartstatus`） | 采集指标并写串口；Windows 下由 GUI 拉起 `usart-status.exe` |
+| 屏端工程 / 闪存包 | `gpu/`、`dist/gpu-upload/` | GpuMaker `.gpu` 与壁纸源 |
+| 辅助脚本 | `screen-preview/` | 预览、圆环表、重建可上传 `.gpu` |
+
+遗留：`macstatus/` 下 Python 与 `host/gui_windows.py` 仅作备份，不是当前发布入口。
+
+公开仓库：<https://github.com/Mars9399/macmini-status-screen>  
+另有自建 Gitea 镜像（若本地 `git remote` 指向 `v.tmsclub.com` 上的 `mars/macmini-status-screen`），与 GitHub 内容对应；勿把 token 写进文档。
+
+---
+
+## 硬件与 `.gpu` 要点
+
+- 面板型号常见为 **GPU400X240_8M**；闪存预算约 **8MB**，完整包需控制体积（大字库如 `hz48.sbin` 可按需省略）。
+- GpuMaker 可识别的 `.gpu` 需按 **Codex 2026-11-22** 工程模式打包（参考 `RouterScreen.gpu`）：
+  - zip 内含 `temp/prj.ini.key` + `temp/prj.ini.val`（`prj.ini` 为 **GBK / CRLF**）
+  - 必须带图片闪存：`temp/pic.idx`、`temp/pic.sbin`，以及页面（`src`）
+  - 仅 `MacStatus/pic` + `src` 的工程 zip **不够**，上传后常黑屏
+- `pic.sbin` 像素为 **RGB565、大端、列优先**（外层 `x`，内层 `y`）。行优先会表现为旋转/花屏。
+- GpuMaker 上传顺序：**先上传图片，再上传页面信息**。
+- 仓库内可用包：
+  - `dist/gpu-upload/MacStatus.gpu`（上传用，说明见同目录 `README.txt`）
+  - `gpu/MacStatus.gpu`（工程副本）
+  - 壁纸 JPEG / 圆环源：`gpu/MacStatus/pic/`、`gpu/MacStatus/pic/rings/`
+- 重建可上传包（需本机有 Codex 模板路径时）：
+
+```bash
+python screen-preview/rebuild_flash_gpu.py
+```
+
+串口参数：主机侧一般为 **115200 8N1**。
+
+---
+
+## 目录一览
+
+```
+macmini-status-screen/
+├── MacStatus.app/          # macOS 应用包（Contents/MacOS/MacStatus）
+├── macstatus/Sources/      # Swift 源码
+├── native/                 # 虚拟显示器 Objective-C（无 HDMI 保活）
+├── windows-gui/            # Rust egui GUI → macstatus-windows.exe
+├── host/                   # Go 引擎 usart-status
+├── gpu/                    # SmartLCD 工程与 raw 壁纸
+├── dist/
+│   ├── gpu-upload/         # 可上传 MacStatus.gpu
+│   ├── windows/            # usart-status.exe、config.json、安装脚本
+│   └── linux/              # Linux 二进制与 systemd 单元
+└── screen-preview/         # 预览与打包脚本
+```
+
+---
+
+## Mac：编译与运行
+
+依赖：macOS、Xcode 命令行工具（`clang` / `swiftc` / `xcrun`）。无独立 `.xcodeproj`，用命令行编译。
+
+```bash
+cd /path/to/macmini-status-screen
+mkdir -p build
+
+clang -arch arm64 -c native/vdisplay_lib.m -o build/vdisplay.o \
+  -fobjc-arc -mmacosx-version-min=13.0
+
+swiftc macstatus/Sources/*.swift build/vdisplay.o \
+  -o build/MacStatus-bin \
+  -sdk "$(xcrun --show-sdk-path)" \
+  -target arm64-apple-macos13.0 \
+  -framework AppKit -framework SwiftUI -framework IOKit \
+  -framework CoreBluetooth -framework CoreGraphics -framework Foundation \
+  -parse-as-library
+
+cp build/MacStatus-bin MacStatus.app/Contents/MacOS/MacStatus
+cp macstatus/Info.plist MacStatus.app/Contents/Info.plist
+mkdir -p MacStatus.app/Contents/Resources
+cp macstatus/AppIcon.icns MacStatus.app/Contents/Resources/AppIcon.icns
+xattr -cr MacStatus.app
+codesign --force --deep --sign - MacStatus.app
+
+open "$(pwd)/MacStatus.app"
+```
+
+启动后应用会枚举 `/dev/cu.usbserial*`、`/dev/cu.usbmodem*`，选中第一个可用口并尝试打开副屏。也可在界面里手动选串口。
+
+串口示例：
+
+```text
+/dev/cu.usbserial-3110
+/dev/cu.usbserial-*
+```
+
+（CH340 / USB-UART 常见为 `cu.usbserial-*`。）
+
+---
+
+## Windows：编译与运行
+
+推荐路径：**Rust GUI** + **Go 引擎**。GUI 负责设定与镜像预览，引擎负责实际串口写屏。
+
+### 1. 编译 Go 引擎
+
+```bat
+cd host
+set GOOS=windows
+set GOARCH=amd64
+go build -o ..\dist\windows-build\usart-status.exe .
+```
+
+也可把产物放到 `dist\windows\usart-status.exe`（仓库已带预编译时可直接用）。GUI 会按顺序查找：
+
+1. `dist/windows-build/usart-status.exe`
+2. `dist/windows/usart-status.exe`
+
+### 2. 编译 Rust GUI
+
+```bat
+cd windows-gui
+cargo build --release
+```
+
+产物：`windows-gui\target\release\macstatus-windows.exe`  
+可按需复制到 `dist\windows\macstatus-windows.exe`。
+
+### 3. 运行
+
+在仓库根目录结构下启动 `macstatus-windows.exe`（需能解析到 `gpu/MacStatus/pic/*.jpg`）。也可使用：
+
+```bat
+dist\windows\UsartStatus-GUI.bat
+```
+
+仅跑引擎（无 GUI）时：
+
+```bat
+dist\windows\usart-status.exe -config dist\windows\config.json
+```
+
+或运行 `dist\windows\install.bat`（复制到 `%LOCALAPPDATA%\UsartStatus` 并注册登录启动）。
+
+串口示例（CH340 等 USB 转串口）：
+
+```text
+COM3
+COM11
+COM30
+```
+
+在 GUI「设定」或 `config.json` / `gui-config.json` 的 `port` 字段填写实际端口。波特率固定 **115200**。
+
+说明：`host\gui_windows.py` 为旧 Tk 界面，不作为当前入口。
+
+---
+
+## Linux（可选）
+
+`dist/linux/` 提供 `usart-status-amd64` / `usart-status-arm64`、`config.json`、`usart-status.service` 与 `deploy-ssh.sh`。默认串口示例：`/dev/ttyUSB0`。源码同在 `host/`（`GOOS=linux`）。
+
+---
+
+## 屏端资源维护
+
+| 操作 | 命令 / 路径 |
+| --- | --- |
+| 壁纸工程 zip（不含闪存，勿单独上传） | `python screen-preview/pack_gpu.py` |
+| 可上传完整 `.gpu` | `python screen-preview/rebuild_flash_gpu.py` → `dist/gpu-upload/` |
+| 圆环帧表 | `python screen-preview/make_ring_sheets.py` |
+| 预览图 | `python screen-preview/render_preview.py` |
+
+`requirements.txt` 目前主要为 `psutil`（Python 辅助路径）；重建 `.gpu` 还需要 Pillow 等本机依赖。
+
+---
+
+## 许可与归属
+
+作者：Mars Xu。仓库未附正式 LICENSE 文件时，以仓库所有者声明为准。
