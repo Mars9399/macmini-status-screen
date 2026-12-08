@@ -332,7 +332,7 @@ func ringDotPos(cx, cy, radius, stroke, n int) (int, int) {
 }
 
 // showRingIcon blits one antialiased cell from the wallpaper's ring sheet (pic 7–12).
-// Sheet layout: index = row*ringFrames + frame; cell already includes arc + percent.
+// Sheet layout: index = row*ringFrames + frame; arc only (live percent is painted separately).
 // Cache key includes hole X so a metric that moves after layout change is redrawn.
 // Keep retrying on miss (Mac SerialPanel); do not permanently disable ICON.
 func (p *panel) showRingIcon(key string, row, cx, cy int, percent float64) bool {
@@ -363,8 +363,33 @@ func (p *panel) showRingIcon(key string, row, cx, cy int, percent float64) bool 
 	}
 	p.rings[cacheKey] = frame
 	p.ringIcons = true
+	// Force hub label redraw — ICON cells may still carry baked 0/12/25… text from
+	// older flash images; paintRingPercent clears that with a wallpaper restore.
 	delete(p.glyphs, key+"v")
 	return true
+}
+
+// paintRingPercent draws the exact sample % over the ICON hub so the readout
+// tracks Task Manager instead of the 9-frame baked labels (0, 12, 25, …).
+func (p *panel) paintRingPercent(key string, cx, cy int, value string, color int) {
+	id := key + "v"
+	const fieldW = 40
+	ty := cy - 6
+	tx := cx - width(value, 12)/2
+	next := glyph{cx - fieldW/2, ty, fieldW, 12, value, 9, color, false}
+	if prev, ok := p.glyphs[id]; ok && prev == next {
+		return
+	}
+	// Wipe a fixed hub slot so baked ICON digits (always centered) disappear.
+	p.restore(cx-fieldW/2, ty, fieldW, 14, false)
+	if value != "" {
+		if p.useLayer {
+			p.ptext(value, tx, ty, color)
+		} else {
+			p.text(value, tx, ty, color, 12, 9)
+		}
+	}
+	p.glyphs[id] = next
 }
 
 // paintOpaqueRing fills track + hub as solid discs — CIRF emergency fallback only.
@@ -536,14 +561,17 @@ func (p *panel) draw(s sample, gauges, texts []string) {
 			continue
 		}
 		pct, label := valueOf(key, s)
+		valueInk := p.ink(key, false)
 		if !p.showRingIcon(key, iconRow, cx, cy, pct) {
 			// Emergency only: flash may lack pic 7–12. Mac keeps retrying ICON and
 			// skips CIRF; Windows keeps a one-frame CIRF so the panel is not blank.
 			arc := ringAccents[i%len(ringAccents)]
-			if c := p.ink(key, false); c >= 20 {
+			if c := valueInk; c >= 20 {
 				arc = c
 			}
 			p.ring("g"+itoa(i), cx, cy, radius, pct, arc, titleOf(key), label)
+		} else {
+			p.paintRingPercent(key, cx, cy, label, valueInk)
 		}
 		capY := cy + radius + 4
 		p.put("g"+itoa(i)+"c", titleOf(key), cx-width(titleOf(key), 12)/2, capY, 48, p.ink(key, true), 12, 9, false)

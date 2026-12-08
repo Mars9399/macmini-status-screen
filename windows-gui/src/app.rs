@@ -381,14 +381,15 @@ impl MacStatusApp {
                 let frac = (pct.clamp(0.0, 100.0) / 100.0) as f64;
                 let arc_r = r - stroke_px * 0.5;
                 paint_arc(&painter, center, arc_r, frac, color, stroke_px);
-                painter.text(
-                    center,
-                    egui::Align2::CENTER_CENTER,
-                    &label,
-                    egui::FontId::proportional(13.0),
-                    color,
-                );
             }
+            // Always paint live % — ICON sheets are arc-only (old sheets may still bake 0/12/25…).
+            painter.text(
+                center,
+                egui::Align2::CENTER_CENTER,
+                &label,
+                egui::FontId::proportional(13.0),
+                color,
+            );
             // Caption floats on wallpaper (PS16 equivalent) — no chip.
             painter.text(
                 Pos2::new(center.x, center.y + r + 13.0),
