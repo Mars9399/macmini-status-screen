@@ -5,6 +5,9 @@ mod engine;
 mod prefs;
 mod sample;
 
+#[cfg(windows)]
+mod tray;
+
 use app::MacStatusApp;
 use eframe::egui;
 use std::path::PathBuf;

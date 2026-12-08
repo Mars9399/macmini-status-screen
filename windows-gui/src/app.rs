@@ -1,6 +1,8 @@
 use crate::engine::{list_ports, set_prevent_sleep, Engine};
 use crate::prefs::{Prefs, ShowAs, METRICS, WALLPAPERS};
 use crate::sample::{Sample, Sampler};
+#[cfg(windows)]
+use crate::tray::{TrayAction, TrayController};
 use eframe::egui::{self, Color32, Pos2, Rect, Rounding, Sense, Stroke, Vec2};
 use egui::epaint::{CircleShape, PathShape, RectShape};
 use std::collections::HashMap;
@@ -58,6 +60,9 @@ pub struct MacStatusApp {
     /// key -> (label_color, value_color)
     inks: HashMap<String, (Color32, Color32)>,
     marquee_scroll: usize,
+    /// Windows notification-area controller (minimize / close → tray).
+    #[cfg(windows)]
+    tray: Option<TrayController>,
 }
 
 impl MacStatusApp {
@@ -84,6 +89,8 @@ impl MacStatusApp {
             last_wall: Instant::now(),
             inks: HashMap::new(),
             marquee_scroll: 0,
+            #[cfg(windows)]
+            tray: TrayController::try_new(cc, cc.egui_ctx.clone()),
         };
         app.reshuffle_inks();
         app.ensure_wallpaper(&cc.egui_ctx);
@@ -496,6 +503,9 @@ impl MacStatusApp {
 
 impl eframe::App for MacStatusApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        #[cfg(windows)]
+        self.handle_tray(ctx);
+
         if self.last_tick.elapsed() >= Duration::from_millis(1000) {
             self.sample = self.sampler.tick();
             self.last_tick = Instant::now();
@@ -544,6 +554,48 @@ impl eframe::App for MacStatusApp {
         set_prevent_sleep(false);
         self.engine.stop();
         self.prefs.save(&self.prefs_path);
+    }
+}
+
+#[cfg(windows)]
+impl MacStatusApp {
+    /// Minimize / close → notification area; tray menu / click → restore or quit.
+    /// Engine child + keep-awake flags are not stopped while hidden.
+    fn handle_tray(&mut self, ctx: &egui::Context) {
+        let Some(tray) = self.tray.as_ref() else {
+            return;
+        };
+
+        let quit = tray.quit_requested();
+        for action in tray.drain_actions() {
+            match action {
+                TrayAction::Show => {
+                    tray.show_from_tray();
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                TrayAction::Quit => {
+                    // Window was shown in the menu handler; finish with a real close.
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        }
+
+        if quit {
+            return;
+        }
+
+        // Title-bar close → hide to tray (typical tray-app behavior; Exit is via tray).
+        if ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            tray.hide_to_tray();
+            return;
+        }
+
+        // Minimize button → leave no taskbar placeholder.
+        if ctx.input(|i| i.viewport().minimized.unwrap_or(false)) && !tray.is_hidden() {
+            tray.hide_to_tray();
+        }
     }
 }
 
