@@ -1,6 +1,6 @@
 use crate::engine::{list_ports, set_prevent_sleep, Engine};
 use crate::prefs::{Prefs, ShowAs, METRICS, WALLPAPERS};
-use crate::sample::{Sample, Sampler};
+use crate::sample::{Sample, SampleNeed, Sampler};
 #[cfg(windows)]
 use crate::tray::{TrayAction, TrayController};
 use eframe::egui::{self, Color32, Pos2, Rect, Rounding, Sense, Stroke, Vec2};
@@ -100,8 +100,15 @@ impl MacStatusApp {
         };
         app.reshuffle_inks();
         app.ensure_wallpaper(&cc.egui_ctx);
-        app.sample = app.sampler.tick();
+        let need = app.sample_need();
+        app.sample = app.sampler.tick(need);
         app
+    }
+
+    fn sample_need(&self) -> SampleNeed {
+        SampleNeed {
+            top: self.prefs.style("top") != ShowAs::Off,
+        }
     }
 
     fn reshuffle_inks(&mut self) {
@@ -548,7 +555,8 @@ impl eframe::App for MacStatusApp {
         self.handle_tray(ctx);
 
         if self.last_tick.elapsed() >= Duration::from_millis(1000) {
-            self.sample = self.sampler.tick();
+            let need = self.sample_need();
+            self.sample = self.sampler.tick(need);
             self.last_tick = Instant::now();
             let hw_len = self.sample.hardware.chars().count().max(1);
             self.marquee_scroll = (self.marquee_scroll + 1) % hw_len;
@@ -561,7 +569,14 @@ impl eframe::App for MacStatusApp {
             }
         }
         self.ensure_wallpaper(ctx);
-        ctx.request_repaint_after(Duration::from_millis(200));
+        // Metrics + marquee advance at 1 Hz; avoid a 5 Hz egui wake that burns CPU.
+        // Settings keep a slightly snappier cadence for controls.
+        let repaint = if self.show_settings {
+            Duration::from_millis(200)
+        } else {
+            Duration::from_millis(1000)
+        };
+        ctx.request_repaint_after(repaint);
 
         egui::CentralPanel::default()
             .frame(egui::Frame::none().fill(Color32::from_rgb(12, 16, 20)))

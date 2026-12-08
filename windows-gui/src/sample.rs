@@ -1,4 +1,6 @@
 use local_ip_address::local_ip;
+use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use sysinfo::{Disks, Networks, System};
 
@@ -29,6 +31,12 @@ pub struct Sample {
     pub hardware: String,
 }
 
+/// What the UI actually needs this tick — skip expensive work when unused.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SampleNeed {
+    pub top: bool,
+}
+
 pub struct Sampler {
     sys: System,
     disks: Disks,
@@ -36,47 +44,111 @@ pub struct Sampler {
     last_net: Instant,
     prev_recv: u64,
     prev_sent: u64,
-    link_bps: u64,
-    model: String,
-    gpu_cached: f32,
-    gpu_at: Instant,
+    link_bps: Arc<Mutex<u64>>,
+    model: Arc<Mutex<String>>,
+    host: String,
     cpu_primed: bool,
+    disk_cached: f32,
+    disk_at: Instant,
+    gpu: Arc<Mutex<f32>>,
+    top_cached: String,
+    top_at: Instant,
 }
 
 impl Sampler {
     pub fn new() -> Self {
-        let mut sys = System::new_all();
-        sys.refresh_all();
-        // Prime CPU counters so the first tick is an interval sample, not a
-        // lifetime average (GetSystemTimes-from-zero ~12% floor on Mars-Laptop).
+        let mut sys = System::new();
+        // Lightweight prime — avoid System::new_all() enumerating every process at startup.
         sys.refresh_cpu_all();
+        sys.refresh_memory();
+        // Establish CPU baseline so the first tick is an interval sample.
+        sys.refresh_cpu_all();
+
+        let gpu = Arc::new(Mutex::new(0.0_f32));
+        {
+            let gpu = Arc::clone(&gpu);
+            let _ = thread::Builder::new()
+                .name("gpu-sample".into())
+                .spawn(move || gpu_refresh_loop(gpu));
+        }
+
+        let model = Arc::new(Mutex::new("PC".to_string()));
+        {
+            let model = Arc::clone(&model);
+            let _ = thread::Builder::new()
+                .name("model-detect".into())
+                .spawn(move || {
+                    let m = read_model();
+                    if let Ok(mut g) = model.lock() {
+                        *g = m;
+                    }
+                });
+        }
+
+        let link_bps = Arc::new(Mutex::new(1_000_000_000u64));
+        {
+            let link_bps = Arc::clone(&link_bps);
+            let _ = thread::Builder::new()
+                .name("link-detect".into())
+                .spawn(move || {
+                    let bps = detect_link_bps();
+                    if let Ok(mut g) = link_bps.lock() {
+                        *g = bps;
+                    }
+                });
+        }
+
+        let disks = Disks::new_with_refreshed_list();
+        let disk_cached = disk_c_percent(&disks);
+
         Self {
             sys,
-            disks: Disks::new_with_refreshed_list(),
+            disks,
             nets: Networks::new_with_refreshed_list(),
             last_net: Instant::now(),
             prev_recv: 0,
             prev_sent: 0,
-            link_bps: detect_link_bps(),
-            model: read_model(),
-            gpu_cached: 0.0,
-            gpu_at: Instant::now()
+            link_bps,
+            model,
+            host: hostname(),
+            cpu_primed: false,
+            disk_cached,
+            disk_at: Instant::now(),
+            gpu,
+            top_cached: String::new(),
+            top_at: Instant::now()
                 .checked_sub(Duration::from_secs(10))
                 .unwrap_or_else(Instant::now),
-            cpu_primed: false,
         }
     }
 
-    pub fn tick(&mut self) -> Sample {
+    pub fn tick(&mut self, need: SampleNeed) -> Sample {
         self.sys.refresh_cpu_all();
         self.sys.refresh_memory();
-        self.sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
-        self.disks.refresh();
         self.nets.refresh();
 
+        // Disk capacity barely moves — refresh rarely (Explorer semantics).
+        if self.disk_at.elapsed() >= Duration::from_secs(30) {
+            self.disks.refresh();
+            self.disk_cached = disk_c_percent(&self.disks);
+            self.disk_at = Instant::now();
+        }
+
+        let model = self
+            .model
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| "PC".into());
+        let link_bps = self
+            .link_bps
+            .lock()
+            .map(|g| *g)
+            .unwrap_or(1_000_000_000)
+            .max(1_000_000);
+
         let mut s = Sample::default();
-        s.host = hostname();
-        s.model = self.model.clone();
+        s.host = self.host.clone();
+        s.model = model;
 
         if !self.cpu_primed {
             // First refresh after new() only establishes a baseline.
@@ -86,7 +158,13 @@ impl Sampler {
             s.cpu = self.sys.global_cpu_usage().clamp(0.0, 100.0);
         }
 
-        s.gpu = self.gpu_percent();
+        s.gpu = self
+            .gpu
+            .lock()
+            .map(|g| *g)
+            .unwrap_or(0.0)
+            .clamp(0.0, 100.0);
+
         let total = self.sys.total_memory().max(1) as f32;
         let used = self.sys.used_memory() as f32;
         s.memory = used / total * 100.0;
@@ -99,17 +177,7 @@ impl Sampler {
             su / st * 100.0
         };
         s.cores = format!("{}", self.sys.cpus().len());
-
-        s.disk = 0.0;
-        for d in self.disks.list() {
-            let mount = d.mount_point().to_string_lossy().to_uppercase();
-            if mount.starts_with("C:") {
-                let tot = d.total_space().max(1) as f32;
-                let avail = d.available_space() as f32;
-                s.disk = (tot - avail) / tot * 100.0;
-                break;
-            }
-        }
+        s.disk = self.disk_cached;
 
         let mut recv = 0u64;
         let mut sent = 0u64;
@@ -141,7 +209,7 @@ impl Sampler {
         self.prev_recv = recv;
         self.prev_sent = sent;
         self.last_net = now;
-        let link_mbps = (self.link_bps.max(1_000_000) as f32) / 1e6;
+        let link_mbps = (link_bps as f32) / 1e6;
         s.net = ((down + up) / link_mbps * 100.0).clamp(0.0, 100.0);
         s.net_text = format!("↓{down:.1} ↑{up:.1}");
         s.disk_io = "0.0/0.0".into();
@@ -157,23 +225,18 @@ impl Sampler {
         };
         s.ip = local_ip().map(|ip| ip.to_string()).unwrap_or_default();
 
-        let mut best = ("".to_string(), 0.0f32);
-        for (_pid, proc) in self.sys.processes() {
-            let name = proc.name().to_string_lossy().to_string();
-            let cpu = proc.cpu_usage();
-            if name.eq_ignore_ascii_case("System Idle Process") || name.eq_ignore_ascii_case("Idle")
-            {
-                continue;
+        if need.top {
+            // Full process walk is expensive — at most every 2s, and only when shown.
+            if self.top_at.elapsed() >= Duration::from_secs(2) {
+                self.sys
+                    .refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+                self.top_cached = pick_top_process(&self.sys);
+                self.top_at = Instant::now();
             }
-            if cpu > best.1 {
-                best = (name.chars().take(16).collect(), cpu);
-            }
-        }
-        s.top = if best.0.is_empty() {
-            String::new()
+            s.top = self.top_cached.clone();
         } else {
-            format!("{} {:.0}%", best.0, best.1)
-        };
+            s.top.clear();
+        }
 
         s.battery = 0.0;
         s.battery_text = "无".into();
@@ -186,22 +249,53 @@ impl Sampler {
         );
         s
     }
+}
 
-    fn gpu_percent(&mut self) -> f32 {
-        if self.gpu_at.elapsed() < Duration::from_secs(2) {
-            return self.gpu_cached;
+fn disk_c_percent(disks: &Disks) -> f32 {
+    for d in disks.list() {
+        let mount = d.mount_point().to_string_lossy().to_uppercase();
+        if mount.starts_with("C:") {
+            let tot = d.total_space().max(1) as f32;
+            let avail = d.available_space() as f32;
+            return (tot - avail) / tot * 100.0;
         }
-        self.gpu_at = Instant::now();
-        self.gpu_cached = sample_gpu();
-        self.gpu_cached
+    }
+    0.0
+}
+
+fn pick_top_process(sys: &System) -> String {
+    let mut best = ("".to_string(), 0.0f32);
+    for (_pid, proc) in sys.processes() {
+        let name = proc.name().to_string_lossy().to_string();
+        let cpu = proc.cpu_usage();
+        if name.eq_ignore_ascii_case("System Idle Process") || name.eq_ignore_ascii_case("Idle") {
+            continue;
+        }
+        if cpu > best.1 {
+            best = (name.chars().take(16).collect(), cpu);
+        }
+    }
+    if best.0.is_empty() {
+        String::new()
+    } else {
+        format!("{} {:.0}%", best.0, best.1)
     }
 }
 
-fn sample_gpu() -> f32 {
-    if let Some(v) = nvidia_gpu() {
-        return v;
+fn gpu_refresh_loop(slot: Arc<Mutex<f32>>) {
+    // Probe once whether nvidia-smi exists so we do not spawn it every cycle on miss.
+    let has_nvidia = nvidia_gpu().is_some();
+    loop {
+        let pct = if has_nvidia {
+            nvidia_gpu().unwrap_or(0.0)
+        } else {
+            pdh_gpu_3d()
+        };
+        if let Ok(mut g) = slot.lock() {
+            *g = pct;
+        }
+        thread::sleep(Duration::from_secs(2));
     }
-    pdh_gpu_3d()
 }
 
 fn nvidia_gpu() -> Option<f32> {
@@ -222,6 +316,7 @@ fn nvidia_gpu() -> Option<f32> {
 }
 
 fn pdh_gpu_3d() -> f32 {
+    // Get-Counter is ~1–2s on this machine — must never run on the egui thread.
     let ps = "(Get-Counter '\\GPU Engine(*engtype_3D*)\\Utilization Percentage' -ErrorAction SilentlyContinue).CounterSamples | Measure-Object -Property CookedValue -Maximum | Select-Object -ExpandProperty Maximum";
     let mut cmd = std::process::Command::new("powershell");
     cmd.args(["-NoProfile", "-NonInteractive", "-Command", ps]);
