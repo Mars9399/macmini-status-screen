@@ -626,9 +626,19 @@ impl MacStatusApp {
         for action in tray.drain_actions() {
             match action {
                 TrayAction::Show => {
+                    // HWND already shown in tray/menu callback; re-sync egui viewport
+                    // state so glow surface / size / focus match the native window.
                     tray.show_from_tray();
                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
+                        816.0, 536.0,
+                    )));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    if let Some(ppp) = ctx.native_pixels_per_point() {
+                        ctx.set_pixels_per_point(ppp.max(1.0));
+                    }
+                    ctx.request_repaint();
                 }
                 TrayAction::Quit => {
                     // Window was shown in the menu handler; finish with a real close.
@@ -651,6 +661,12 @@ impl MacStatusApp {
         // Minimize button → leave no taskbar placeholder.
         if ctx.input(|i| i.viewport().minimized.unwrap_or(false)) && !tray.is_hidden() {
             tray.hide_to_tray();
+            return;
+        }
+
+        // Keep a normal-placement snapshot so minimize→hide can restore full size.
+        if !tray.is_hidden() {
+            tray.remember_placement();
         }
     }
 }
