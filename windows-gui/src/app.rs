@@ -13,6 +13,9 @@ const PANEL_W: f32 = 400.0;
 const PANEL_H: f32 = 240.0;
 const SCALE: f32 = 2.0;
 const GAUGE_CENTERS: [f32; 5] = [52.0, 126.0, 200.0, 274.0, 348.0];
+const RING_CELL: f32 = 68.0;
+const RING_FRAMES: usize = 9;
+const RING_ROWS: usize = 5;
 const CHROME_SOLID: Color32 = Color32::from_rgb(28, 34, 42);
 /// Deeper liquid-glass veil (matches panel ABOX ~18–20) — no white stroke, no text chips.
 fn glass_fill() -> Color32 {
@@ -53,6 +56,8 @@ pub struct MacStatusApp {
     show_settings: bool,
     ports: Vec<String>,
     wallpaper_tex: Option<egui::TextureHandle>,
+    /// Ring ICON sheet for current wallpaper (pic/rings/{6+wallpaper}.png).
+    ring_sheet_tex: Option<egui::TextureHandle>,
     wallpaper_loaded: u8,
     last_tick: Instant,
     last_wall: Instant,
@@ -84,6 +89,7 @@ impl MacStatusApp {
             show_settings: false,
             ports: list_ports(),
             wallpaper_tex: None,
+            ring_sheet_tex: None,
             wallpaper_loaded: 0,
             last_tick: Instant::now() - Duration::from_secs(2),
             last_wall: Instant::now(),
@@ -176,6 +182,10 @@ impl MacStatusApp {
         }
         let path = self.pic_dir.join(format!("{}.jpg", self.prefs.wallpaper));
         self.wallpaper_tex = load_texture(ctx, &path, "wallpaper");
+        // Local preview of flashed ICON sheets (pic 7–12 ↔ rings/7–12.png).
+        let sheet = 6 + self.prefs.wallpaper;
+        let ring_path = self.pic_dir.join("rings").join(format!("{sheet}.png"));
+        self.ring_sheet_tex = load_texture(ctx, &ring_path, "ring-sheet");
         self.wallpaper_loaded = self.prefs.wallpaper;
     }
 
@@ -336,12 +346,43 @@ impl MacStatusApp {
             let center = map(cx, cy);
             let r = radius * sc;
             let stroke_px = stroke * sc;
-            // Fully opaque ring body: solid track disc + solid hub (no wallpaper bleed).
-            painter.add(CircleShape::filled(center, r, TRACK));
-            painter.add(CircleShape::filled(center, (r - stroke_px).max(1.0), CHROME_SOLID));
-            let frac = (pct.clamp(0.0, 100.0) / 100.0) as f64;
-            let arc_r = r - stroke_px * 0.5;
-            paint_arc(&painter, center, arc_r, frac, color, stroke_px);
+            let icon_row = GAUGE_CENTERS.iter().position(|&sx| (sx - cx).abs() < 0.5);
+            let painted_icon = if let (Some(tex), Some(row)) = (&self.ring_sheet_tex, icon_row) {
+                let frame = ((pct.clamp(0.0, 100.0) / 100.0) * (RING_FRAMES as f32 - 1.0))
+                    .round()
+                    .clamp(0.0, (RING_FRAMES - 1) as f32) as usize;
+                let half = RING_CELL * 0.5 * sc;
+                let dest = Rect::from_min_max(
+                    Pos2::new(center.x - half, center.y - half),
+                    Pos2::new(center.x + half, center.y + half),
+                );
+                let u0 = frame as f32 / RING_FRAMES as f32;
+                let u1 = (frame + 1) as f32 / RING_FRAMES as f32;
+                let v0 = row as f32 / RING_ROWS as f32;
+                let v1 = (row + 1) as f32 / RING_ROWS as f32;
+                painter.image(
+                    tex.id(),
+                    dest,
+                    egui::Rect::from_min_max(egui::pos2(u0, v0), egui::pos2(u1, v1)),
+                    Color32::WHITE,
+                );
+                true
+            } else {
+                false
+            };
+            if !painted_icon {
+                // Fallback vector ring when local rings/*.png is missing.
+                painter.add(CircleShape::filled(center, r, TRACK));
+                painter.add(CircleShape::filled(
+                    center,
+                    (r - stroke_px).max(1.0),
+                    CHROME_SOLID,
+                ));
+                let frac = (pct.clamp(0.0, 100.0) / 100.0) as f64;
+                let arc_r = r - stroke_px * 0.5;
+                paint_arc(&painter, center, arc_r, frac, color, stroke_px);
+            }
+            // Always paint live % — ICON sheets are arc-only (old sheets may still bake 0/12/25…).
             painter.text(
                 center,
                 egui::Align2::CENTER_CENTER,

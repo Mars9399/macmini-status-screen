@@ -345,7 +345,11 @@ final class SerialPanel {
             // Sheet rows were cropped at ringSlotXs; ICON row must follow the hole, not the metric.
             guard let iconRow = Self.ringSlotXs.firstIndex(of: cx) else { continue }
             // Always prefer flashed antialiased ICON rings (pic 7–12). No vector CIRF fallback.
-            _ = showRingIcon(key: item.key, row: iconRow, cx: cx, cy: cy, pct: item.pct)
+            if showRingIcon(key: item.key, row: iconRow, cx: cx, cy: cy, pct: item.pct) {
+                // Live % over hub — ICON sheets are arc-only (old flash may still bake 0/12/25…).
+                let label = String(format: "%.0f%%", item.pct)
+                paintRingPercent(key: item.key, cx: cx, cy: cy, value: label, color: ink(item.key, label: false))
+            }
             put("cap-\(item.key)", item.title, x: cx - 32, y: cy + 36, maxW: 64, color: ink(item.key, label: true), size: 12, bg: 9)
         }
 
@@ -477,6 +481,25 @@ final class SerialPanel {
         // Keep retrying ICON on later frames; never fall back to vector CIRF rings.
         rings[cacheKey] = nil
         return false
+    }
+
+    /// Exact % over ICON hub so readouts track Activity Monitor / Task Manager.
+    private func paintRingPercent(key: String, cx: Int, cy: Int, value: String, color: Int) {
+        let id = "gv-\(key)"
+        let fieldW = 40
+        let ty = cy - 6
+        let tx = cx - width(value, size: 12) / 2
+        let next = Glyph(x: cx - fieldW / 2, y: ty, w: fieldW, h: 12, text: value, color: color, bg: 9, size: 12)
+        if let prev = glyphs[id], prev.text == value, prev.color == color, prev.x == next.x, prev.y == next.y {
+            return
+        }
+        restoreWallpaper(x: cx - fieldW / 2, y: ty, w: fieldW, h: 14)
+        if useLayer {
+            ptext(value, x: tx, y: ty, color: color, size: 12)
+        } else {
+            text(value, x: tx, y: ty, color: color, size: 12, bg: 9)
+        }
+        glyphs[id] = next
     }
 
     private func ringDot(_ cx: Int, _ cy: Int, _ radius: Int, _ stroke: Int, _ step: Int, _ color: Int) {

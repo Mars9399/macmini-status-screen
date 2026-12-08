@@ -41,15 +41,16 @@ func (l *link) command(body string) error {
 }
 
 type panel struct {
-	link     link
-	glyphs   map[string]glyph
-	rings    map[string]int
-	inks     map[string][2]int // label, value color indices
-	picture  int
-	useLayer bool // BPIC layer 1 ready for ABOX / PS16
-	glassOK  bool // top+dock ABOX liquid glass (never draw white BOX outlines)
-	scroll   int
-	rng      *rand.Rand
+	link      link
+	glyphs    map[string]glyph
+	rings     map[string]int
+	inks      map[string][2]int // label, value color indices
+	picture   int
+	useLayer  bool // BPIC layer 1 ready for ABOX / PS16
+	glassOK   bool // top+dock ABOX liquid glass (never draw white BOX outlines)
+	ringIcons bool // prefer flashed ring sheets (pic 7–12) via ICON
+	scroll    int
+	rng       *rand.Rand
 }
 
 type glyph struct {
@@ -62,14 +63,26 @@ type glyph struct {
 
 func newPanel(p *port, picture int) *panel {
 	return &panel{
-		link:    link{port: p},
-		glyphs:  map[string]glyph{},
-		rings:   map[string]int{},
-		inks:    map[string][2]int{},
-		picture: picture,
-		rng:     rand.New(rand.NewSource(time.Now().UnixNano())),
+		link:      link{port: p},
+		glyphs:    map[string]glyph{},
+		rings:     map[string]int{},
+		inks:      map[string][2]int{},
+		picture:   picture,
+		ringIcons: true,
+		rng:       rand.New(rand.NewSource(time.Now().UnixNano())),
 	}
 }
+
+// Ring ICON sheets (pic 7–12) match make_ring_sheets.py / SerialPanel.swift:
+// 9 load frames × 5 fixed hole rows, cell 68×68. pic = 6 + wallpaper.
+const (
+	ringCell     = 68
+	ringFrames   = 9
+	ringIconRows = 5
+)
+
+// Fixed hole X positions used when cropping sheet rows; ICON row must follow the hole.
+var ringSlotXs = []int{52, 126, 200, 274, 348}
 
 // Mac-aligned bright palette (SCC 20+); readable on dark glass / wallpaper.
 var brightRGB = [][3]int{
@@ -200,6 +213,7 @@ func (p *panel) showPicture(id int) {
 	p.picture = id
 	p.glyphs = map[string]glyph{}
 	p.rings = map[string]int{}
+	p.ringIcons = true // retry ICON sheets for the new wallpaper's ring pic (7–12)
 	p.scroll = 0
 	p.prepareInks()
 	if p.useLayer {
@@ -317,7 +331,68 @@ func ringDotPos(cx, cy, radius, stroke, n int) (int, int) {
 	return x, y
 }
 
-// paintOpaqueRing fills track + hub as solid discs — no wallpaper bleed / pixel loss.
+// showRingIcon blits one antialiased cell from the wallpaper's ring sheet (pic 7–12).
+// Sheet layout: index = row*ringFrames + frame; arc only (live percent is painted separately).
+// Cache key includes hole X so a metric that moves after layout change is redrawn.
+// Keep retrying on miss (Mac SerialPanel); do not permanently disable ICON.
+func (p *panel) showRingIcon(key string, row, cx, cy int, percent float64) bool {
+	if percent < 0 {
+		percent = 0
+	}
+	if percent > 100 {
+		percent = 100
+	}
+	frame := int(math.Round(percent / 100 * float64(ringFrames-1)))
+	if frame < 0 {
+		frame = 0
+	}
+	if frame > ringFrames-1 {
+		frame = ringFrames - 1
+	}
+	cacheKey := fmt.Sprintf("%s@%d", key, cx)
+	if prev, ok := p.rings[cacheKey]; ok && prev == frame {
+		return true
+	}
+	origin := ringCell / 2
+	index := row*ringFrames + frame
+	pic := 6 + p.picture
+	cmd := fmt.Sprintf("ICON(%d,%d,%d,%d,%d,%d);", cx-origin, cy-origin, pic, ringFrames, ringIconRows, index)
+	if err := p.link.command(cmd); err != nil {
+		delete(p.rings, cacheKey)
+		return false
+	}
+	p.rings[cacheKey] = frame
+	p.ringIcons = true
+	// Force hub label redraw — ICON cells may still carry baked 0/12/25… text from
+	// older flash images; paintRingPercent clears that with a wallpaper restore.
+	delete(p.glyphs, key+"v")
+	return true
+}
+
+// paintRingPercent draws the exact sample % over the ICON hub so the readout
+// tracks Task Manager instead of the 9-frame baked labels (0, 12, 25, …).
+func (p *panel) paintRingPercent(key string, cx, cy int, value string, color int) {
+	id := key + "v"
+	const fieldW = 40
+	ty := cy - 6
+	tx := cx - width(value, 12)/2
+	next := glyph{cx - fieldW/2, ty, fieldW, 12, value, 9, color, false}
+	if prev, ok := p.glyphs[id]; ok && prev == next {
+		return
+	}
+	// Wipe a fixed hub slot so baked ICON digits (always centered) disappear.
+	p.restore(cx-fieldW/2, ty, fieldW, 14, false)
+	if value != "" {
+		if p.useLayer {
+			p.ptext(value, tx, ty, color)
+		} else {
+			p.text(value, tx, ty, color, 12, 9)
+		}
+	}
+	p.glyphs[id] = next
+}
+
+// paintOpaqueRing fills track + hub as solid discs — CIRF emergency fallback only.
 func (p *panel) paintOpaqueRing(cx, cy, radius, stroke int) {
 	_ = p.link.command(fmt.Sprintf("CIRF(%d,%d,%d,11);", cx, cy, radius))
 	inner := radius - stroke
@@ -326,7 +401,7 @@ func (p *panel) paintOpaqueRing(cx, cy, radius, stroke int) {
 	}
 }
 
-// ring: fully opaque track/hub/progress — differential arc update (no transparent CIR strokes).
+// ring CIRF fallback: opaque track/hub/progress dots when ICON sheets are missing from flash.
 func (p *panel) ring(id string, cx, cy, radius int, percent float64, color int, label, value string) {
 	if percent < 0 {
 		percent = 0
@@ -469,16 +544,37 @@ func (p *panel) draw(s sample, gauges, texts []string) {
 	ringAccents := []int{3, 4, 5, 6, 7}
 	centers := gaugeCenters(len(gauges))
 	const radius = 32
+	const cy = 88
+	// Prefer flashed ICON sheets (pic 7–12). Row must match the hole X used when
+	// cropping sheets — not the metric name — so 副屏项目 remaps stay aligned.
 	for i := 0; i < len(centers) && i < len(gauges); i++ {
 		key := gauges[i]
-		pct, label := valueOf(key, s)
-		arc := ringAccents[i%len(ringAccents)]
-		if c := p.ink(key, false); c >= 20 {
-			arc = c
+		cx := centers[i]
+		iconRow := -1
+		for r, sx := range ringSlotXs {
+			if sx == cx {
+				iconRow = r
+				break
+			}
 		}
-		p.ring("g"+itoa(i), centers[i], 88, radius, pct, arc, titleOf(key), label)
-		capY := 88 + radius + 4
-		p.put("g"+itoa(i)+"c", titleOf(key), centers[i]-width(titleOf(key), 12)/2, capY, 48, p.ink(key, true), 12, 9, false)
+		if iconRow < 0 {
+			continue
+		}
+		pct, label := valueOf(key, s)
+		valueInk := p.ink(key, false)
+		if !p.showRingIcon(key, iconRow, cx, cy, pct) {
+			// Emergency only: flash may lack pic 7–12. Mac keeps retrying ICON and
+			// skips CIRF; Windows keeps a one-frame CIRF so the panel is not blank.
+			arc := ringAccents[i%len(ringAccents)]
+			if c := valueInk; c >= 20 {
+				arc = c
+			}
+			p.ring("g"+itoa(i), cx, cy, radius, pct, arc, titleOf(key), label)
+		} else {
+			p.paintRingPercent(key, cx, cy, label, valueInk)
+		}
+		capY := cy + radius + 4
+		p.put("g"+itoa(i)+"c", titleOf(key), cx-width(titleOf(key), 12)/2, capY, 48, p.ink(key, true), 12, 9, false)
 	}
 
 	// Bottom dock texts sit on liquid-glass chrome (PS16 when glassOK).

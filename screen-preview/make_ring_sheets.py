@@ -3,15 +3,16 @@
 
 Each sheet is picture 7–12. Columns are 9 load frames (0%…100%).
 Rows are the five fixed slots: CPU, GPU, 内存, 硬盘, 网络.
-Cells are cropped from that wallpaper, then the arc and percent are
-painted at 4× and downsampled so the edge stays smooth on the panel.
+Cells are cropped from that wallpaper, then only the arc is painted at 4×
+and downsampled. Live percent text is drawn by the host (PS16 / egui) so
+readouts track Task Manager instead of discrete baked 0/12/25… labels.
 """
 
 from __future__ import annotations
 
 from pathlib import Path
 
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw
 
 ROOT = Path(__file__).resolve().parents[1]
 PIC = ROOT / "gpu" / "MacStatus" / "pic"
@@ -28,20 +29,8 @@ ACCENTS = [
 ]
 
 
-def font(size: int) -> ImageFont.ImageFont:
-    for path in (
-        "/System/Library/Fonts/SFNS.ttf",
-        "/System/Library/Fonts/Supplemental/Arial.ttf",
-        "/Library/Fonts/Arial.ttf",
-    ):
-        if Path(path).exists():
-            return ImageFont.truetype(path, size)
-    return ImageFont.load_default()
-
-
 def sheet_for(wall: Image.Image) -> Image.Image:
     big = wall.resize((wall.width * SCALE, wall.height * SCALE), Image.Resampling.LANCZOS)
-    face = font(15 * SCALE)
     cols, rows = FRAMES, len(SLOTS)
     sheet = Image.new("RGB", (CELL * cols, CELL * rows))
     half = CELL // 2
@@ -65,10 +54,6 @@ def sheet_for(wall: Image.Image) -> Image.Image:
                 draw.arc(box, 0, 360, fill=accent, width=width)
             elif extent > 0.5:
                 draw.arc(box, start=-90, end=-90 + extent, fill=accent, width=width)
-            label = f"{int(round(pct))}%"
-            center = CELL * SCALE / 2
-            draw.text((center + SCALE, center + SCALE), label, font=face, fill=(0, 0, 0, 160), anchor="mm")
-            draw.text((center, center), label, font=face, fill=(255, 255, 255, 235), anchor="mm")
             small = cell.resize((CELL, CELL), Image.Resampling.LANCZOS).convert("RGB")
             sheet.paste(small, (col * CELL, row * CELL))
     return sheet

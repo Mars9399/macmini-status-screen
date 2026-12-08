@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unsafe"
@@ -22,16 +23,24 @@ var (
 )
 
 var prevIdle, prevKernel, prevUser uint64
+var cpuPrimed bool
 var prevAt time.Time
 var cachedModel string
 var smoothCPU, smoothMem, smoothDisk, smoothNet, smoothSwap float64
 var smoothInit bool
 
+var (
+	gpuMu     sync.Mutex
+	gpuCached float64
+	gpuAt     time.Time
+	gpuOnce   sync.Once
+)
+
 func collect() sample {
 	now := time.Now()
 	s := sample{host: hostname(), model: windowsModel()}
 	rawCPU := cpuPercent()
-	s.gpu = 0
+	s.gpu = gpuPercent()
 	var rawMem float64
 	rawMem, s.memText = memory()
 	rawDisk := disk()
@@ -39,10 +48,14 @@ func collect() sample {
 	s.uptime = uptimeText()
 	s.ip = firstIP()
 	var rawNet float64
-	s.netText, rawNet = netSample(now.Sub(prevAt).Seconds())
+	dt := now.Sub(prevAt).Seconds()
+	if prevAt.IsZero() {
+		dt = 0
+	}
+	s.netText, rawNet = netSample(dt)
 	s.ioText = "0/0"
 	s.cores = coresText()
-	s.pressure = "n/a"
+	s.pressure = pressureText(rawMem)
 	s.topText = ""
 	s.battery = 0
 	s.batText = "无"
@@ -50,17 +63,28 @@ func collect() sample {
 		s.model,
 		s.cores + "核",
 		s.memText,
-		"磁盘 " + formatPct(s.disk),
+		"磁盘 " + formatPct(rawDisk),
 	}, "  ·  "))
-	// EMA dampens ring step chatter that caused visible redraw flashes.
+	// Light EMA only — heavy smoothing was masking Task Manager deltas and
+	// kept the first lifetime-CPU seed (~12%) visible for many ticks.
 	s.cpu, s.memory, s.disk, s.netPct, s.swap = smoothPercents(rawCPU, rawMem, rawDisk, rawNet, 0)
 	s.loadText = formatPct(s.cpu)
 	prevAt = now
 	return s
 }
 
+func pressureText(mem float64) string {
+	if mem < 80 {
+		return "正常"
+	}
+	if mem < 95 {
+		return "警告"
+	}
+	return "临界"
+}
+
 func smoothPercents(cpu, mem, disk, net, swap float64) (float64, float64, float64, float64, float64) {
-	const a = 0.35
+	const a = 0.55
 	if !smoothInit {
 		smoothCPU, smoothMem, smoothDisk, smoothNet, smoothSwap = cpu, mem, disk, net, swap
 		smoothInit = true
@@ -112,6 +136,10 @@ func filetime(ft syscall.Filetime) uint64 {
 	return uint64(ft.HighDateTime)<<32 + uint64(ft.LowDateTime)
 }
 
+// cpuPercent matches Task Manager "CPU" / PDH \Processor(_Total)\% Processor Time
+// via GetSystemTimes. Kernel time already includes idle; busy = (kernel+user) - idle.
+// The first call only primes counters — using prev=0 yields lifetime average since
+// boot (often ~12% on this machine) and seeded the ring floor.
 func cpuPercent() float64 {
 	var idle, kernel, user syscall.Filetime
 	r, _, _ := procGetSystemTimes.Call(
@@ -125,14 +153,30 @@ func cpuPercent() float64 {
 	idleN := filetime(idle)
 	kernelN := filetime(kernel)
 	userN := filetime(user)
+	if !cpuPrimed {
+		prevIdle, prevKernel, prevUser = idleN, kernelN, userN
+		cpuPrimed = true
+		return 0
+	}
 	idleDelta := idleN - prevIdle
 	totalDelta := (kernelN - prevKernel) + (userN - prevUser)
 	prevIdle, prevKernel, prevUser = idleN, kernelN, userN
 	if totalDelta == 0 {
 		return 0
 	}
+	// Guard unsigned underflow if a rare race makes idleDelta > totalDelta.
+	if idleDelta > totalDelta {
+		return 0
+	}
 	busy := totalDelta - idleDelta
-	return float64(busy) / float64(totalDelta) * 100
+	pct := float64(busy) / float64(totalDelta) * 100
+	if pct < 0 {
+		return 0
+	}
+	if pct > 100 {
+		return 100
+	}
+	return pct
 }
 
 type memoryStatusEx struct {
@@ -155,6 +199,8 @@ func memory() (float64, string) {
 		return 0, "0"
 	}
 	used := st.totalPhys - st.availPhys
+	// Prefer exact used/total (Task Manager Memory in-use %). memoryLoad is a
+	// rounded hint and can lag under rapid allocation.
 	pct := float64(used) / float64(st.totalPhys) * 100
 	return pct, gb(used) + "/" + gb(st.totalPhys)
 }
@@ -175,6 +221,8 @@ func disk() float64 {
 	if r == 0 || total == 0 {
 		return 0
 	}
+	// Capacity used % (same as Mac collector / Explorer). Task Manager Performance
+	// "Disk" active-time is a different metric — see docs.
 	return float64(total-free) / float64(total) * 100
 }
 
@@ -206,6 +254,10 @@ func firstIP() string {
 		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
 			continue
 		}
+		name := strings.ToLower(iface.Name)
+		if strings.Contains(name, "vethernet") || strings.Contains(name, "wsl") || strings.Contains(name, "loopback") {
+			continue
+		}
 		addrs, _ := iface.Addrs()
 		for _, addr := range addrs {
 			ip, _, err := net.ParseCIDR(addr.String())
@@ -218,21 +270,32 @@ func firstIP() string {
 }
 
 var prevIn, prevOut uint64
+var prevNetSpeed uint64
 
 func netSample(dt float64) (string, float64) {
-	in, out, speed := readInterfaces()
+	in, out, speed := readPrimaryInterface()
 	text := "D0 U0"
 	var pct float64
 	if dt > 0.2 && (prevIn > 0 || prevOut > 0) {
 		din := wrapped(in, prevIn)
 		dout := wrapped(out, prevOut)
 		text = "D" + strconv.FormatFloat(float64(din)*8/dt/1e6, 'f', 1, 64) + " U" + strconv.FormatFloat(float64(dout)*8/dt/1e6, 'f', 1, 64)
-		if speed == 0 {
-			speed = 1_000_000_000
+		useSpeed := speed
+		if useSpeed == 0 {
+			useSpeed = prevNetSpeed
 		}
-		pct = float64(din+dout) * 8 / dt / float64(speed) * 100
+		if useSpeed == 0 {
+			useSpeed = 1_000_000_000
+		}
+		pct = float64(din+dout) * 8 / dt / float64(useSpeed) * 100
+		if pct > 100 {
+			pct = 100
+		}
 	}
 	prevIn, prevOut = in, out
+	if speed > 0 {
+		prevNetSpeed = speed
+	}
 	return text, pct
 }
 
@@ -240,7 +303,8 @@ func wrapped(now, prev uint64) uint64 {
 	if now >= prev {
 		return now - prev
 	}
-	return now + (1 << 32) - prev
+	// GetIfTable counters are 32-bit; wrap at 2^32.
+	return now + (1<<32) - prev
 }
 
 type mibIfRow struct {
@@ -270,7 +334,31 @@ type mibIfRow struct {
 	descr       [256]byte
 }
 
-func readInterfaces() (uint64, uint64, uint64) {
+func utf16Z(u [256]uint16) string {
+	n := 0
+	for n < len(u) && u[n] != 0 {
+		n++
+	}
+	return syscall.UTF16ToString(u[:n])
+}
+
+func skipIfaceName(name string) bool {
+	l := strings.ToLower(name)
+	for _, bad := range []string{
+		"loopback", "isatap", "teredo", "vethernet", "wsl", "hyper-v",
+		"virtual", "vpn", "tap", "bluetooth", "pseudo",
+	} {
+		if strings.Contains(l, bad) {
+			return true
+		}
+	}
+	return false
+}
+
+// readPrimaryInterface picks the busiest non-virtual adapter so link-speed %
+// matches the NIC Task Manager shows, instead of summing WSL/vEthernet into a
+// 10 Gbps ceiling that collapses the ring toward 0.
+func readPrimaryInterface() (uint64, uint64, uint64) {
 	dll := syscall.NewLazyDLL("iphlpapi.dll")
 	proc := dll.NewProc("GetIfTable")
 	var size uint32
@@ -288,19 +376,29 @@ func readInterfaces() (uint64, uint64, uint64) {
 	if int(num)*rowSize+4 > len(buf) {
 		return 0, 0, 0
 	}
-	var in, out, speed uint64
+
+	type cand struct {
+		in, out, speed, traffic uint64
+	}
+	var best cand
 	for i := 0; i < int(num); i++ {
 		row := (*mibIfRow)(unsafe.Pointer(&buf[4+i*rowSize]))
-		if row.typ == 24 {
+		if row.typ == 24 || row.oper != 1 {
 			continue
 		}
-		in += uint64(row.inOctets)
-		out += uint64(row.outOctets)
-		if uint64(row.speed) > speed {
-			speed = uint64(row.speed)
+		name := utf16Z(row.name)
+		if skipIfaceName(name) {
+			continue
+		}
+		in := uint64(row.inOctets)
+		out := uint64(row.outOctets)
+		speed := uint64(row.speed)
+		traffic := in + out
+		if traffic >= best.traffic && speed > 0 {
+			best = cand{in, out, speed, traffic}
 		}
 	}
-	return in, out, speed
+	return best.in, best.out, best.speed
 }
 
 func coresText() string {
@@ -308,4 +406,73 @@ func coresText() string {
 		return n
 	}
 	return "1"
+}
+
+// gpuPercent approximates Task Manager GPU (3D engine) via PDH. Cached ~2s so
+// the panel tick stays snappy; nvidia-smi is preferred when present.
+func gpuPercent() float64 {
+	gpuOnce.Do(func() {
+		go gpuRefreshLoop()
+	})
+	gpuMu.Lock()
+	defer gpuMu.Unlock()
+	return gpuCached
+}
+
+func gpuRefreshLoop() {
+	for {
+		pct := sampleGPU()
+		gpuMu.Lock()
+		gpuCached = pct
+		gpuAt = time.Now()
+		gpuMu.Unlock()
+		time.Sleep(2 * time.Second)
+	}
+}
+
+func sampleGPU() float64 {
+	if pct, ok := nvidiaGPU(); ok {
+		return pct
+	}
+	return pdhGPU3D()
+}
+
+func nvidiaGPU() (float64, bool) {
+	cmd := exec.Command("nvidia-smi", "--query-gpu=utilization.gpu", "--format=csv,noheader,nounits")
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	out, err := cmd.Output()
+	if err != nil {
+		return 0, false
+	}
+	line := strings.TrimSpace(strings.Split(string(out), "\n")[0])
+	v, err := strconv.ParseFloat(strings.TrimSpace(line), 64)
+	if err != nil {
+		return 0, false
+	}
+	if v < 0 {
+		v = 0
+	}
+	if v > 100 {
+		v = 100
+	}
+	return v, true
+}
+
+func pdhGPU3D() float64 {
+	// Max of 3D engine util — same basis Task Manager's primary GPU tile uses.
+	ps := `(Get-Counter '\GPU Engine(*engtype_3D*)\Utilization Percentage' -ErrorAction SilentlyContinue).CounterSamples | Measure-Object -Property CookedValue -Maximum | Select-Object -ExpandProperty Maximum`
+	cmd := exec.Command("powershell", "-NoProfile", "-NonInteractive", "-Command", ps)
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	out, err := cmd.Output()
+	if err != nil {
+		return 0
+	}
+	v, err := strconv.ParseFloat(strings.TrimSpace(string(out)), 64)
+	if err != nil || v < 0 {
+		return 0
+	}
+	if v > 100 {
+		return 100
+	}
+	return v
 }

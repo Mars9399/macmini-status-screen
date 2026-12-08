@@ -1,5 +1,5 @@
 use local_ip_address::local_ip;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use sysinfo::{Disks, Networks, System};
 
 #[cfg(windows)]
@@ -33,24 +33,37 @@ pub struct Sampler {
     sys: System,
     disks: Disks,
     nets: Networks,
-    last_net: std::time::Instant,
+    last_net: Instant,
     prev_recv: u64,
     prev_sent: u64,
+    link_bps: u64,
     model: String,
+    gpu_cached: f32,
+    gpu_at: Instant,
+    cpu_primed: bool,
 }
 
 impl Sampler {
     pub fn new() -> Self {
         let mut sys = System::new_all();
         sys.refresh_all();
+        // Prime CPU counters so the first tick is an interval sample, not a
+        // lifetime average (GetSystemTimes-from-zero ~12% floor on Mars-Laptop).
+        sys.refresh_cpu_all();
         Self {
             sys,
             disks: Disks::new_with_refreshed_list(),
             nets: Networks::new_with_refreshed_list(),
-            last_net: std::time::Instant::now(),
+            last_net: Instant::now(),
             prev_recv: 0,
             prev_sent: 0,
+            link_bps: detect_link_bps(),
             model: read_model(),
+            gpu_cached: 0.0,
+            gpu_at: Instant::now()
+                .checked_sub(Duration::from_secs(10))
+                .unwrap_or_else(Instant::now),
+            cpu_primed: false,
         }
     }
 
@@ -64,8 +77,16 @@ impl Sampler {
         let mut s = Sample::default();
         s.host = hostname();
         s.model = self.model.clone();
-        s.cpu = self.sys.global_cpu_usage();
-        s.gpu = 0.0;
+
+        if !self.cpu_primed {
+            // First refresh after new() only establishes a baseline.
+            self.cpu_primed = true;
+            s.cpu = 0.0;
+        } else {
+            s.cpu = self.sys.global_cpu_usage().clamp(0.0, 100.0);
+        }
+
+        s.gpu = self.gpu_percent();
         let total = self.sys.total_memory().max(1) as f32;
         let used = self.sys.used_memory() as f32;
         s.memory = used / total * 100.0;
@@ -92,11 +113,20 @@ impl Sampler {
 
         let mut recv = 0u64;
         let mut sent = 0u64;
-        for (_name, data) in self.nets.list() {
+        for (name, data) in self.nets.list() {
+            let lname = name.to_ascii_lowercase();
+            if lname.contains("loopback")
+                || lname.contains("vethernet")
+                || lname.contains("wsl")
+                || lname.contains("hyper-v")
+                || lname.contains("bluetooth")
+            {
+                continue;
+            }
             recv = recv.saturating_add(data.total_received());
             sent = sent.saturating_add(data.total_transmitted());
         }
-        let now = std::time::Instant::now();
+        let now = Instant::now();
         let dt = now.duration_since(self.last_net).as_secs_f32().max(0.2);
         let down = if self.prev_recv == 0 {
             0.0
@@ -111,7 +141,8 @@ impl Sampler {
         self.prev_recv = recv;
         self.prev_sent = sent;
         self.last_net = now;
-        s.net = ((down + up) * 5.0).min(100.0);
+        let link_mbps = (self.link_bps.max(1_000_000) as f32) / 1e6;
+        s.net = ((down + up) / link_mbps * 100.0).clamp(0.0, 100.0);
         s.net_text = format!("↓{down:.1} ↑{up:.1}");
         s.disk_io = "0.0/0.0".into();
 
@@ -155,6 +186,71 @@ impl Sampler {
         );
         s
     }
+
+    fn gpu_percent(&mut self) -> f32 {
+        if self.gpu_at.elapsed() < Duration::from_secs(2) {
+            return self.gpu_cached;
+        }
+        self.gpu_at = Instant::now();
+        self.gpu_cached = sample_gpu();
+        self.gpu_cached
+    }
+}
+
+fn sample_gpu() -> f32 {
+    if let Some(v) = nvidia_gpu() {
+        return v;
+    }
+    pdh_gpu_3d()
+}
+
+fn nvidia_gpu() -> Option<f32> {
+    let mut cmd = std::process::Command::new("nvidia-smi");
+    cmd.args([
+        "--query-gpu=utilization.gpu",
+        "--format=csv,noheader,nounits",
+    ]);
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let line = text.lines().next()?.trim();
+    line.parse::<f32>().ok().map(|v| v.clamp(0.0, 100.0))
+}
+
+fn pdh_gpu_3d() -> f32 {
+    let ps = "(Get-Counter '\\GPU Engine(*engtype_3D*)\\Utilization Percentage' -ErrorAction SilentlyContinue).CounterSamples | Measure-Object -Property CookedValue -Maximum | Select-Object -ExpandProperty Maximum";
+    let mut cmd = std::process::Command::new("powershell");
+    cmd.args(["-NoProfile", "-NonInteractive", "-Command", ps]);
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
+    let Ok(out) = cmd.output() else {
+        return 0.0;
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    text.trim()
+        .parse::<f32>()
+        .unwrap_or(0.0)
+        .clamp(0.0, 100.0)
+}
+
+fn detect_link_bps() -> u64 {
+    let ps = "(Get-NetAdapter | Where-Object { $_.Status -eq 'Up' -and $_.Name -notmatch 'vEthernet|WSL|Hyper-V|Loopback|Bluetooth' } | Sort-Object -Property LinkSpeed -Descending | Select-Object -First 1).Speed";
+    let mut cmd = std::process::Command::new("powershell");
+    cmd.args(["-NoProfile", "-NonInteractive", "-Command", ps]);
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
+    if let Ok(out) = cmd.output() {
+        if let Ok(v) = String::from_utf8_lossy(&out.stdout).trim().parse::<u64>() {
+            if v > 0 {
+                return v;
+            }
+        }
+    }
+    1_000_000_000
 }
 
 fn hostname() -> String {
