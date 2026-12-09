@@ -1,4 +1,5 @@
-use crate::engine::{list_ports, set_prevent_sleep, Engine};
+use crate::engine::{list_ports, resolve_port, set_prevent_sleep, Engine};
+use crate::paths::AppPaths;
 use crate::prefs::{Prefs, ShowAs, METRICS, WALLPAPERS};
 use crate::sample::{Sample, SampleNeed, Sampler};
 #[cfg(windows)]
@@ -45,7 +46,6 @@ const INK_KEYS: &[&str] = &[
 ];
 
 pub struct MacStatusApp {
-    root: PathBuf,
     prefs_path: PathBuf,
     prefs: Prefs,
     draft: Prefs,
@@ -53,6 +53,8 @@ pub struct MacStatusApp {
     sampler: Sampler,
     engine: Engine,
     display_on: bool,
+    /// Last failure enabling 副屏开 (missing engine / serial / spawn).
+    panel_status: Option<String>,
     show_settings: bool,
     ports: Vec<String>,
     wallpaper_tex: Option<egui::TextureHandle>,
@@ -71,23 +73,37 @@ pub struct MacStatusApp {
 }
 
 impl MacStatusApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, root: PathBuf) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, paths: AppPaths) -> Self {
         install_cjk_fonts(&cc.egui_ctx);
-        let prefs_path = root.join("dist/windows-build/gui-prefs.json");
-        let prefs = Prefs::load(&prefs_path);
+        let prefs_path = paths.prefs_path();
+        let mut prefs = Prefs::load(&prefs_path);
+        let ports = list_ports();
+        let resolved = resolve_port(&prefs.port, &ports);
+        if resolved != prefs.port {
+            prefs.port = resolved;
+            prefs.save(&prefs_path);
+        }
         set_prevent_sleep(prefs.prevent_sleep);
+        let engine_missing = !paths.engine_exe.exists();
         let mut app = Self {
-            pic_dir: root.join("gpu/MacStatus/pic"),
-            engine: Engine::new(&root),
-            root,
+            pic_dir: paths.pic_dir.clone(),
+            engine: Engine::new(&paths),
             prefs_path,
             draft: prefs.clone(),
             prefs,
             sample: Sample::default(),
             sampler: Sampler::new(),
             display_on: false,
+            panel_status: if engine_missing {
+                Some(format!(
+                    "引擎缺失: {}\n请拷贝完整的 dist\\windows-build（需含 usart-status.exe）。",
+                    paths.engine_exe.display()
+                ))
+            } else {
+                None
+            },
             show_settings: false,
-            ports: list_ports(),
+            ports,
             wallpaper_tex: None,
             ring_sheet_tex: None,
             wallpaper_loaded: 0,
@@ -227,13 +243,21 @@ impl MacStatusApp {
     }
 
     fn toggle_display(&mut self, on: bool) {
-        self.display_on = on;
         if on {
-            if let Err(_e) = self.engine.start(&self.prefs) {
-                self.display_on = false;
+            match self.engine.start(&self.prefs) {
+                Ok(()) => {
+                    self.display_on = true;
+                    self.panel_status = None;
+                }
+                Err(e) => {
+                    self.display_on = false;
+                    self.panel_status = Some(e);
+                }
             }
         } else {
             self.engine.stop();
+            self.display_on = false;
+            self.panel_status = None;
         }
     }
 
@@ -447,8 +471,13 @@ impl MacStatusApp {
         egui::ScrollArea::vertical().show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label("串口");
+                let port_label = if self.draft.port.is_empty() {
+                    "（未检测到 COM）".to_string()
+                } else {
+                    self.draft.port.clone()
+                };
                 egui::ComboBox::from_id_salt("port")
-                    .selected_text(self.draft.port.clone())
+                    .selected_text(port_label)
                     .show_ui(ui, |ui| {
                         for p in self.ports.clone() {
                             ui.selectable_value(&mut self.draft.port, p.clone(), p);
@@ -456,13 +485,15 @@ impl MacStatusApp {
                     });
                 if ui.button("刷新").clicked() {
                     self.ports = list_ports();
-                    if !self.ports.iter().any(|p| p == &self.draft.port) {
-                        if let Some(first) = self.ports.first().cloned() {
-                            self.draft.port = first;
-                        }
-                    }
+                    self.draft.port = resolve_port(&self.draft.port, &self.ports);
                 }
             });
+            if self.ports.is_empty() {
+                ui.colored_label(
+                    Color32::from_rgb(255, 180, 120),
+                    "未检测到串口。请安装 USB-UART 驱动后点「刷新」。",
+                );
+            }
 
             ui.add_space(8.0);
             ui.horizontal(|ui| {
@@ -506,9 +537,30 @@ impl MacStatusApp {
                 "防休眠 / 无HDMI（保持系统与显示器清醒）",
             );
 
-            let mut display = self.display_on;
-            if ui.checkbox(&mut display, "副屏开").changed() {
-                self.toggle_display(display);
+            let engine_ok = self.engine.exe_path().exists();
+            let port_ok = !self.draft.port.is_empty();
+            let can_enable = engine_ok && port_ok;
+            ui.horizontal(|ui| {
+                let mut display = self.display_on;
+                ui.add_enabled_ui(can_enable || self.display_on, |ui| {
+                    if ui.checkbox(&mut display, "副屏开").changed() {
+                        // Apply current draft port before starting so the checkbox
+                        // uses the COM the user just selected without needing 应用.
+                        if display {
+                            self.prefs.port = self.draft.port.clone();
+                            self.prefs.save(&self.prefs_path);
+                        }
+                        self.toggle_display(display);
+                    }
+                });
+                if !engine_ok {
+                    ui.colored_label(Color32::from_rgb(255, 120, 120), "引擎缺失");
+                } else if !port_ok {
+                    ui.colored_label(Color32::from_rgb(255, 180, 120), "先选串口");
+                }
+            });
+            if let Some(msg) = self.panel_status.clone() {
+                ui.colored_label(Color32::from_rgb(255, 140, 120), msg);
             }
 
             ui.add_space(8.0);
@@ -562,6 +614,11 @@ impl eframe::App for MacStatusApp {
             self.marquee_scroll = (self.marquee_scroll + 1) % hw_len;
             if self.display_on && !self.engine.is_running() {
                 self.display_on = false;
+                let detail = self
+                    .engine
+                    .last_error_log()
+                    .unwrap_or_else(|| "引擎已退出（串口断开或启动失败）".into());
+                self.panel_status = Some(format!("副屏已关闭: {detail}"));
             }
             let secs = self.prefs.wallpaper_seconds.max(5) as u64;
             if self.prefs.wallpaper_auto && self.last_wall.elapsed() >= Duration::from_secs(secs) {

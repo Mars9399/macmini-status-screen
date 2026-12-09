@@ -21,8 +21,15 @@ Output: `windows-gui\target\release\macstatus-windows.exe`
 
 Copy (optional) to `dist\windows\macstatus-windows.exe`.
 
-## Run
+## Run (portable)
 
-Place next to repo layout so `gpu/MacStatus/pic/*.jpg` and `dist/windows-build/usart-status.exe` resolve, or run from the repo.
+Ship the whole `dist\windows-build` folder. Required side-by-side:
+
+- `macstatus-windows.exe`
+- `usart-status.exe`
+
+The GUI resolves the engine **next to itself** first, then falls back to a full repo checkout (`gpu/MacStatus/pic/...`). It never hard-codes a machine path. Release builds use `+crt-static` so `VCRUNTIME140.dll` is not required on target PCs.
+
+If 「副屏开」 refuses to stay checked, the settings page shows the reason (missing engine, no COM port, or serial open failure from `engine-stderr.log`).
 
 `host\gui_windows.py` is legacy / backup only — not the shipping entrypoint.

@@ -2,6 +2,7 @@
 
 mod app;
 mod engine;
+mod paths;
 mod prefs;
 mod sample;
 
@@ -10,7 +11,7 @@ mod tray;
 
 use app::MacStatusApp;
 use eframe::egui;
-use std::path::PathBuf;
+use paths::discover;
 
 /// Logical client size for the panel mirror (400×240 @ 2×) plus chrome.
 const WINDOW_INNER: [f32; 2] = [816.0, 536.0];
@@ -21,7 +22,7 @@ fn main() -> eframe::Result<()> {
     #[cfg(windows)]
     enable_dpi_awareness();
 
-    let root = discover_root();
+    let paths = discover();
     let open_settings = std::env::args().any(|a| a == "--settings");
     let native = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -39,7 +40,7 @@ fn main() -> eframe::Result<()> {
             // Keep egui points aligned with the native scale factor (no extra zoom).
             let ppp = cc.egui_ctx.native_pixels_per_point().unwrap_or(1.0);
             cc.egui_ctx.set_pixels_per_point(ppp.max(1.0));
-            let mut app = MacStatusApp::new(cc, root);
+            let mut app = MacStatusApp::new(cc, paths);
             if open_settings {
                 app.open_settings_now();
             }
@@ -69,36 +70,4 @@ fn enable_dpi_awareness() {
             let _ = SetProcessDpiAwareness(PROCESS_PER_MONITOR_DPI_AWARE);
         }
     }
-}
-
-fn discover_root() -> PathBuf {
-    if let Ok(exe) = std::env::current_exe() {
-        // dist/windows/macstatus-windows.exe -> repo root
-        if let Some(dist) = exe.parent().and_then(|p| p.parent()) {
-            if dist.join("gpu/MacStatus/pic/1.jpg").exists() {
-                return dist.to_path_buf();
-            }
-            if let Some(root) = dist.parent() {
-                if root.join("gpu/MacStatus/pic/1.jpg").exists() {
-                    return root.to_path_buf();
-                }
-            }
-        }
-        // windows-gui/target/release/...
-        if let Some(root) = exe
-            .ancestors()
-            .find(|p| p.join("gpu/MacStatus/pic/1.jpg").exists())
-        {
-            return root.to_path_buf();
-        }
-    }
-    if let Ok(cwd) = std::env::current_dir() {
-        if let Some(root) = cwd
-            .ancestors()
-            .find(|p| p.join("gpu/MacStatus/pic/1.jpg").exists())
-        {
-            return root.to_path_buf();
-        }
-    }
-    PathBuf::from(r"D:\Work\macmini-status-screen")
 }

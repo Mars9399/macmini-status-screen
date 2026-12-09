@@ -116,24 +116,26 @@ set GOARCH=amd64
 go build -o ..\dist\windows-build\usart-status.exe .
 ```
 
-也可把产物放到 `dist\windows\usart-status.exe`（仓库已带预编译时可直接用）。GUI 会按顺序查找：
+也可把产物放到 `dist\windows\usart-status.exe`（仓库已带预编译时可直接用）。GUI 查找顺序：
 
-1. `dist/windows-build/usart-status.exe`
-2. `dist/windows/usart-status.exe`
+1. **同目录** `usart-status.exe`（便携：只拷 `dist\windows-build` 即可）
+2. `dist/windows-build/usart-status.exe`（完整仓库）
+3. `dist/windows/usart-status.exe`
 
 ### 2. 编译 Rust GUI
 
 ```bat
 cd windows-gui
 cargo build --release
+copy /Y target\release\macstatus-windows.exe ..\dist\windows-build\macstatus-windows.exe
 ```
 
-产物：`windows-gui\target\release\macstatus-windows.exe`  
-可按需复制到 `dist\windows\macstatus-windows.exe`。
+产物默认复制到 `dist\windows-build\`。Release 使用 `+crt-static`，目标机一般不需要再装 VC 运行库。
 
 ### 3. 运行
 
-在仓库根目录结构下启动 `macstatus-windows.exe`（需能解析到 `gpu/MacStatus/pic/*.jpg`）。也可使用：
+**推荐：** 整夹拷贝 `dist\windows-build\` 到任意 PC，双击 `macstatus-windows.exe` → 设定 → 选串口 → 「副屏开」。  
+完整仓库下也可解析 `gpu/MacStatus/pic/*.jpg` 做壁纸预览。快捷方式：
 
 ```bat
 dist\windows\UsartStatus-GUI.bat

@@ -1,34 +1,38 @@
+use crate::paths::AppPaths;
 use crate::prefs::{EngineConfig, Prefs};
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::thread;
+use std::time::Duration;
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+/// Go engine exits immediately when the serial port cannot open; wait briefly so we
+/// can surface stderr instead of a silent checkbox bounce.
+const START_GRACE: Duration = Duration::from_millis(400);
 
 pub struct Engine {
     child: Option<Child>,
     exe: PathBuf,
     config_path: PathBuf,
+    log_path: PathBuf,
 }
 
 impl Engine {
-    pub fn new(root: &Path) -> Self {
-        let candidates = [
-            root.join("dist/windows-build/usart-status.exe"),
-            root.join("dist/windows/usart-status.exe"),
-        ];
-        let exe = candidates
-            .into_iter()
-            .find(|p| p.exists())
-            .unwrap_or_else(|| root.join("dist/windows-build/usart-status.exe"));
-        let config_path = root.join("dist/windows-build/gui-config.json");
+    pub fn new(paths: &AppPaths) -> Self {
         Self {
             child: None,
-            exe,
-            config_path,
+            exe: paths.engine_exe.clone(),
+            config_path: paths.config_path(),
+            log_path: paths.engine_log_path(),
         }
+    }
+
+    pub fn exe_path(&self) -> &Path {
+        &self.exe
     }
 
     pub fn is_running(&mut self) -> bool {
@@ -65,27 +69,70 @@ impl Engine {
         }
     }
 
+    pub fn last_error_log(&self) -> Option<String> {
+        let raw = std::fs::read_to_string(&self.log_path).ok()?;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.lines().last().unwrap_or(trimmed).to_string())
+        }
+    }
+
     pub fn start(&mut self, prefs: &Prefs) -> Result<(), String> {
         self.stop();
         if !self.exe.exists() {
-            return Err(format!("引擎缺失: {}", self.exe.display()));
+            return Err(format!(
+                "引擎缺失: {}\n请将 usart-status.exe 与 macstatus-windows.exe 放在同一目录（拷贝整个 dist\\windows-build）。",
+                self.exe.display()
+            ));
+        }
+        if prefs.port.trim().is_empty() {
+            return Err("未选择串口。请先在设定里选择可用 COM 口。".into());
         }
         self.write_config(prefs);
+        let _ = std::fs::remove_file(&self.log_path);
+        let log_file = File::create(&self.log_path).map_err(|e| {
+            format!(
+                "无法写入引擎日志 {}: {e}",
+                self.log_path.display()
+            )
+        })?;
         let mut cmd = Command::new(&self.exe);
         cmd.arg("-config")
             .arg(&self.config_path)
             .current_dir(self.exe.parent().unwrap_or_else(|| Path::new(".")))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stderr(Stdio::from(log_file));
         #[cfg(windows)]
         cmd.creation_flags(CREATE_NO_WINDOW);
-        match cmd.spawn() {
-            Ok(child) => {
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("无法启动引擎 {}: {e}", self.exe.display()))?;
+
+        thread::sleep(START_GRACE);
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                self.child = None;
+                let detail = self
+                    .last_error_log()
+                    .unwrap_or_else(|| format!("进程已退出 ({status})"));
+                Err(format!(
+                    "副屏引擎启动失败（串口 {}）: {detail}",
+                    prefs.port
+                ))
+            }
+            Ok(None) => {
                 self.child = Some(child);
                 Ok(())
             }
-            Err(e) => Err(e.to_string()),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                self.child = None;
+                Err(format!("检查引擎状态失败: {e}"))
+            }
         }
     }
 
@@ -96,13 +143,6 @@ impl Engine {
         }
     }
 
-    pub fn restart_if_running(&mut self, prefs: &Prefs, want_on: bool) {
-        if want_on {
-            let _ = self.start(prefs);
-        } else {
-            self.stop();
-        }
-    }
 }
 
 impl Drop for Engine {
@@ -132,6 +172,7 @@ pub fn set_prevent_sleep(enabled: bool) {
 #[cfg(not(windows))]
 pub fn set_prevent_sleep(_enabled: bool) {}
 
+/// Real COM ports only — never invent COM11/COM3 placeholders (breaks other PCs).
 pub fn list_ports() -> Vec<String> {
     let mut ports: Vec<String> = serialport::available_ports()
         .unwrap_or_default()
@@ -139,8 +180,13 @@ pub fn list_ports() -> Vec<String> {
         .map(|p| p.port_name)
         .collect();
     ports.sort();
-    if ports.is_empty() {
-        ports = vec!["COM11".into(), "COM3".into()];
-    }
     ports
+}
+
+/// Prefer a live port when the saved preference is missing on this machine.
+pub fn resolve_port(preferred: &str, ports: &[String]) -> String {
+    if ports.iter().any(|p| p == preferred) {
+        return preferred.to_string();
+    }
+    ports.first().cloned().unwrap_or_default()
 }
