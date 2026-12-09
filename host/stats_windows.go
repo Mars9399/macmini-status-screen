@@ -30,10 +30,12 @@ var smoothCPU, smoothMem, smoothDisk, smoothNet, smoothSwap float64
 var smoothInit bool
 
 var (
-	gpuMu     sync.Mutex
-	gpuCached float64
-	gpuAt     time.Time
-	gpuOnce   sync.Once
+	gpuMu       sync.Mutex
+	gpuCached   float64
+	gpuAt       time.Time
+	gpuOnce     sync.Once
+	gpuHasNvidia bool
+	gpuNvidiaChecked bool
 )
 
 func collect() sample {
@@ -431,8 +433,19 @@ func gpuRefreshLoop() {
 }
 
 func sampleGPU() float64 {
-	if pct, ok := nvidiaGPU(); ok {
-		return pct
+	// nvidia-smi miss still costs a process spawn (~50ms+); probe once.
+	if !gpuNvidiaChecked {
+		if pct, ok := nvidiaGPU(); ok {
+			gpuHasNvidia = true
+			gpuNvidiaChecked = true
+			return pct
+		}
+		gpuNvidiaChecked = true
+		gpuHasNvidia = false
+	} else if gpuHasNvidia {
+		if pct, ok := nvidiaGPU(); ok {
+			return pct
+		}
 	}
 	return pdhGPU3D()
 }

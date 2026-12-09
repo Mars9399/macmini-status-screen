@@ -105,7 +105,8 @@ impl Default for Prefs {
         mode.insert("top".into(), ShowAs::Text);
         mode.insert("cores".into(), ShowAs::Off);
         Self {
-            port: "COM11".into(),
+            // Empty until list_ports / resolve_port picks a live COM on this PC.
+            port: String::new(),
             wallpaper: 1,
             wallpaper_auto: false,
             wallpaper_random: true,

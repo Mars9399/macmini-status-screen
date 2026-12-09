@@ -116,30 +116,32 @@ set GOARCH=amd64
 go build -o ..\dist\windows-build\usart-status.exe .
 ```
 
-也可把产物放到 `dist\windows\usart-status.exe`（仓库已带预编译时可直接用）。GUI 会按顺序查找：
+也可把产物放到 `dist\windows\usart-status.exe`（仓库已带预编译时可直接用）。GUI 查找顺序：
 
-1. `dist/windows-build/usart-status.exe`
-2. `dist/windows/usart-status.exe`
+1. **同目录** `usart-status.exe`（便携：只拷 `dist\windows-build` 即可）
+2. `dist/windows-build/usart-status.exe`（完整仓库）
+3. `dist/windows/usart-status.exe`
 
 ### 2. 编译 Rust GUI
 
 ```bat
 cd windows-gui
 cargo build --release
+copy /Y target\release\macstatus-windows.exe ..\dist\windows-build\macstatus-windows.exe
 ```
 
-产物：`windows-gui\target\release\macstatus-windows.exe`  
-可按需复制到 `dist\windows\macstatus-windows.exe`。
+产物默认复制到 `dist\windows-build\`。Release 使用 `+crt-static`，目标机一般不需要再装 VC 运行库。
 
 ### 3. 运行
 
-在仓库根目录结构下启动 `macstatus-windows.exe`（需能解析到 `gpu/MacStatus/pic/*.jpg`）。也可使用：
+**推荐：** 整夹拷贝 `dist\windows-build\` 到任意 PC，双击 `macstatus-windows.exe` → 设定 → 选串口 → 「副屏开」。  
+完整仓库下也可解析 `gpu/MacStatus/pic/*.jpg` 做壁纸预览。快捷方式：
 
 ```bat
 dist\windows\UsartStatus-GUI.bat
 ```
 
-**托盘最小化：** 点击窗口最小化或关闭按钮时，主窗口会隐藏且**不占用任务栏占位**，图标出现在任务栏最右侧通知区域（系统托盘）。左键单击 / 双击托盘图标，或右键菜单选「显示」可恢复窗口；选「退出」才真正结束程序。最小化到托盘期间，串口写屏引擎与防休眠保持运行。
+**托盘最小化：** 点击窗口最小化或关闭按钮时，主窗口会隐藏且**不占用任务栏占位**，图标出现在任务栏最右侧通知区域（系统托盘）。左键单击 / 双击托盘图标，或右键菜单选「显示」可恢复窗口（托盘回调内直接 `ShowWindow` / `WINDOWPLACEMENT`，避免隐藏 HWND 收不到 egui 重绘）；选「退出」才真正结束程序。PE 嵌入 PerMonitorV2 DPI 清单，恢复时重申客户区 `816×536`，避免最小化→隐藏后出现极低分辨率窗口。最小化到托盘期间，串口写屏引擎与防休眠保持运行。
 
 仅跑引擎（无 GUI）时：
 

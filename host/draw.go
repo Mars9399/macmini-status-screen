@@ -44,6 +44,7 @@ type panel struct {
 	link      link
 	glyphs    map[string]glyph
 	rings     map[string]int
+	ringPend  map[string]int // pending ICON frame awaiting confirmation (anti-flicker)
 	inks      map[string][2]int // label, value color indices
 	picture   int
 	useLayer  bool // BPIC layer 1 ready for ABOX / PS16
@@ -66,6 +67,7 @@ func newPanel(p *port, picture int) *panel {
 		link:      link{port: p},
 		glyphs:    map[string]glyph{},
 		rings:     map[string]int{},
+		ringPend:  map[string]int{},
 		inks:      map[string][2]int{},
 		picture:   picture,
 		ringIcons: true,
@@ -213,6 +215,7 @@ func (p *panel) showPicture(id int) {
 	p.picture = id
 	p.glyphs = map[string]glyph{}
 	p.rings = map[string]int{}
+	p.ringPend = map[string]int{}
 	p.ringIcons = true // retry ICON sheets for the new wallpaper's ring pic (7–12)
 	p.scroll = 0
 	p.prepareInks()
@@ -351,7 +354,16 @@ func (p *panel) showRingIcon(key string, row, cx, cy int, percent float64) bool 
 	}
 	cacheKey := fmt.Sprintf("%s@%d", key, cx)
 	if prev, ok := p.rings[cacheKey]; ok && prev == frame {
+		delete(p.ringPend, cacheKey)
 		return true
+	}
+	// EMA noise often flips adjacent frames every tick; require the same new
+	// frame twice before paying for an ICON + hub restore on the serial link.
+	if _, ok := p.rings[cacheKey]; ok {
+		if pend, seeing := p.ringPend[cacheKey]; !(seeing && pend == frame) {
+			p.ringPend[cacheKey] = frame
+			return true
+		}
 	}
 	origin := ringCell / 2
 	index := row*ringFrames + frame
@@ -359,9 +371,11 @@ func (p *panel) showRingIcon(key string, row, cx, cy int, percent float64) bool 
 	cmd := fmt.Sprintf("ICON(%d,%d,%d,%d,%d,%d);", cx-origin, cy-origin, pic, ringFrames, ringIconRows, index)
 	if err := p.link.command(cmd); err != nil {
 		delete(p.rings, cacheKey)
+		delete(p.ringPend, cacheKey)
 		return false
 	}
 	p.rings[cacheKey] = frame
+	delete(p.ringPend, cacheKey)
 	p.ringIcons = true
 	// Force hub label redraw — ICON cells may still carry baked 0/12/25… text from
 	// older flash images; paintRingPercent clears that with a wallpaper restore.
@@ -475,6 +489,11 @@ func (p *panel) marquee(value string, x, y, maxW, color, size, bg int) {
 	source := value
 	if source == "" {
 		source = " "
+	}
+	// Fits without scrolling — use cached put (no per-tick CPIC/ABOX flood).
+	if width(source, size) <= maxW {
+		p.put("hw", source, x, y, maxW, color, size, bg, true)
+		return
 	}
 	source += "    "
 	runes := []rune(source)
