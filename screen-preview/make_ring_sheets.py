@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """Antialiased load-ring sheets, one per wallpaper.
 
-Each sheet is picture 7–12. Columns are 21 load frames (~5% steps, 0%…100%).
+Each sheet is picture 7–12. Columns are 9 load frames (0%…100%).
 Rows are the five fixed slots: CPU, GPU, 内存, 硬盘, 网络.
+Keep sheets at 612×340 (9×68) so they match GPU400X240_8M flash and the
+host ICON(xs=9, ys=5) call. Wider atlases (e.g. 21 frames / 1428px) cause
+mis-sliced overlapping rings when flash and software disagree.
 Cells are cropped from that wallpaper, then only the arc is painted at 4×
 and downsampled. Live percent text is drawn by the host (PS16 / egui) so
-readouts track Activity Monitor / Task Manager instead of discrete
-baked 0/12/25… labels from the old 9-frame sheets.
+readouts track Activity Monitor / Task Manager instead of baked 0/12/25… labels.
 """
 
 from __future__ import annotations
@@ -18,7 +20,7 @@ from PIL import Image, ImageDraw
 ROOT = Path(__file__).resolve().parents[1]
 PIC = ROOT / "gpu" / "MacStatus" / "pic"
 CELL = 68
-FRAMES = 21
+FRAMES = 9
 SCALE = 4
 SLOTS = [(52, 88), (126, 88), (200, 88), (274, 88), (348, 88)]
 ACCENTS = [

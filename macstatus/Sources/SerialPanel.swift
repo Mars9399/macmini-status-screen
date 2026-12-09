@@ -6,8 +6,10 @@ import Foundation
 final class SerialPanel {
     private static let ringSteps = 48
     private static let ringCell = 68
-    /// 21 frames → ~5% steps (was 9 → baked-looking 0/12/25…). Arc-only sheets; hub % is live.
-    private static let ringFrames = 21
+    /// 9 frames × 5 rows → 612×340 sheets (fits GPU400X240_8M). Hub % is live via paintRingPercent.
+    /// Do not raise frame count without keeping pic width compatible with flashed ICON sheets —
+    /// ICON(xs=frames) against a narrower flash (or truncated 8M payload) mis-slices cells and stacks rings.
+    private static let ringFrames = 9
     /// Flashed ICON sheets (pic 7–12) are cropped per fixed slot X. Row must match that hole.
     private static let ringSlotXs = [52, 126, 200, 274, 348]
     private static let ringIconRows = 5

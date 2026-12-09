@@ -15,7 +15,7 @@ const PANEL_H: f32 = 240.0;
 const SCALE: f32 = 2.0;
 const GAUGE_CENTERS: [f32; 5] = [52.0, 126.0, 200.0, 274.0, 348.0];
 const RING_CELL: f32 = 68.0;
-const RING_FRAMES: usize = 21;
+const RING_FRAMES: usize = 9;
 const RING_ROWS: usize = 5;
 const CHROME_SOLID: Color32 = Color32::from_rgb(28, 34, 42);
 /// Deeper liquid-glass veil (matches panel ABOX ~18–20) — no white stroke, no text chips.

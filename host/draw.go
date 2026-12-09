@@ -76,10 +76,11 @@ func newPanel(p *port, picture int) *panel {
 }
 
 // Ring ICON sheets (pic 7–12) match make_ring_sheets.py / SerialPanel.swift:
-// 21 load frames (~5% steps) × 5 fixed hole rows, cell 68×68. pic = 6 + wallpaper.
+// 9 load frames × 5 fixed hole rows, cell 68×68 → 612×340 (GPU400X240_8M-safe).
+// Wider frame counts (e.g. 21 → 1428px) mismatch older flash / truncate on 8M and overlap.
 const (
 	ringCell     = 68
-	ringFrames   = 21
+	ringFrames   = 9
 	ringIconRows = 5
 )
 
