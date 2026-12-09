@@ -413,13 +413,14 @@ impl MacStatusApp {
                 let arc_r = r - stroke_px * 0.5;
                 paint_arc(&painter, center, arc_r, frac, color, stroke_px);
             }
-            // Always paint live % — ICON sheets are arc-only (old sheets may still bake 0/12/25…).
+            // Live % on a solid hub disc (arc-only ICON sheets have no baked digits).
+            painter.add(CircleShape::filled(center, (r - stroke_px - 2.0).max(8.0), CHROME_SOLID));
             painter.text(
                 center,
                 egui::Align2::CENTER_CENTER,
                 &label,
                 egui::FontId::proportional(13.0),
-                color,
+                Color32::from_rgb(232, 236, 240),
             );
             // Caption floats on wallpaper (PS16 equivalent) — no chip.
             painter.text(

@@ -384,25 +384,29 @@ func (p *panel) showRingIcon(key string, row, cx, cy int, percent float64) bool 
 	return true
 }
 
-// paintRingPercent draws the exact sample % over the ICON hub so the readout
-// tracks Task Manager instead of the 9-frame baked labels (0, 12, 25, …).
+// paintRingPercent draws the exact sample % on the ICON hub (same plane as ICON).
+// PS16/PS12 on layer 1 sits under the ICON blit after BPIC, so digits never appear;
+// clear a solid hub with CIRF then DS12 like the old vector-ring label path.
 func (p *panel) paintRingPercent(key string, cx, cy int, value string, color int) {
 	id := key + "v"
-	const fieldW = 40
+	const hubR = 18
 	ty := cy - 6
 	tx := cx - width(value, 12)/2
-	next := glyph{cx - fieldW/2, ty, fieldW, 12, value, 9, color, false}
+	ink := color
+	if ink < 20 {
+		ink = 1
+	}
+	w := width(value, 12)
+	if w < 24 {
+		w = 24
+	}
+	next := glyph{tx, ty, w, 12, value, 8, ink, false}
 	if prev, ok := p.glyphs[id]; ok && prev == next {
 		return
 	}
-	// Wipe a fixed hub slot so baked ICON digits (always centered) disappear.
-	p.restore(cx-fieldW/2, ty, fieldW, 14, false)
+	_ = p.link.command(fmt.Sprintf("CIRF(%d,%d,%d,8);", cx, cy, hubR))
 	if value != "" {
-		if p.useLayer {
-			p.ptext(value, tx, ty, color)
-		} else {
-			p.text(value, tx, ty, color, 12, 9)
-		}
+		p.text(value, tx, ty, ink, 12, 8)
 	}
 	p.glyphs[id] = next
 }
@@ -590,9 +594,9 @@ func (p *panel) draw(s sample, gauges, texts []string) {
 				arc = c
 			}
 			p.ring("g"+itoa(i), cx, cy, radius, pct, arc, titleOf(key), label)
-		} else {
-			p.paintRingPercent(key, cx, cy, label, valueInk)
 		}
+		// Always DS12 hub % after ICON (or on top of emergency ring label refresh).
+		p.paintRingPercent(key, cx, cy, label, valueInk)
 		capY := cy + radius + 4
 		p.put("g"+itoa(i)+"c", titleOf(key), cx-width(titleOf(key), 12)/2, capY, 48, p.ink(key, true), 12, 9, false)
 	}
