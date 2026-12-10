@@ -729,6 +729,15 @@ impl MacStatusApp {
             return;
         };
 
+        // Second-launch focus (ShowWindow from another process) while tray-hidden.
+        if tray.sync_from_win32() {
+            self.tray_idle.store(false, Ordering::Relaxed);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            ctx.request_repaint();
+        }
+
         let quit = tray.quit_requested();
         for action in tray.drain_actions() {
             match action {

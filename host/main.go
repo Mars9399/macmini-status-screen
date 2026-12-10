@@ -22,6 +22,7 @@ type config struct {
 }
 
 func main() {
+	exitIfEngineAlreadyRunning()
 	path := flag.String("config", "config.json", "配置文件")
 	flag.Parse()
 	cfg := loadConfig(*path)

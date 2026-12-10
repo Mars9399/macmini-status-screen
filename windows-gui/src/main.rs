@@ -7,6 +7,8 @@ mod prefs;
 mod sample;
 
 #[cfg(windows)]
+mod single_instance;
+#[cfg(windows)]
 mod tray;
 
 use app::MacStatusApp;
@@ -21,6 +23,16 @@ fn main() -> eframe::Result<()> {
     // (looks like a low-resolution / blurry main window on HiDPI).
     #[cfg(windows)]
     enable_dpi_awareness();
+
+    // Named mutex: second launch focuses the existing window (or tray instance) and exits.
+    #[cfg(windows)]
+    let _instance = match single_instance::try_acquire() {
+        Some(guard) => guard,
+        None => {
+            single_instance::focus_existing();
+            return Ok(());
+        }
+    };
 
     let paths = discover();
     let open_settings = std::env::args().any(|a| a == "--settings");
