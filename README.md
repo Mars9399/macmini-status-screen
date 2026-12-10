@@ -17,11 +17,23 @@ Mars Xu 的 Mac mini 状态副屏项目：主机通过 **USART 串口** 驱动 S
 公开仓库：<https://github.com/Mars9399/macmini-status-screen>  
 另有自建 Gitea 镜像（若本地 `git remote` 指向 `v.tmsclub.com` 上的 `mars/macmini-status-screen`），与 GitHub 内容对应；勿把 token 写进文档。
 
+许可：**[MIT](LICENSE)**（Copyright © 2026 Mars Xu）。
+
+### 当前已发布行为（摘要）
+
+- **Windows 空闲 CPU**：egui 用后台 1Hz 唤醒，避免每帧 `request_repaint_after` 连环重绘；GPU 用进程内 PDH（不再周期性 spawn PowerShell `Get-Counter`）；托盘隐藏时几乎不画桌面。
+- **单实例**：`macstatus-windows` / `usart-status` 各用命名互斥；二次启动 GUI 会聚焦已有窗口（含托盘恢复），二次引擎直接退出以免抢串口。
+- **电池环**：Windows 经 `GetSystemPowerStatus` 读系统电量；设定项为「电池」（非 Mac BLE 外设列表）。
+- **环心数字**：ICON 弧表 + 同平面 `CIRF` hub + `DS12` 实时 `%`（勿再用 layer-1 `PS12`，否则字被盖住）。
+- **Mac 圆环**：负载 EMA 平滑；图集 **9 帧 / 612×340**（与 GPU400X240_8M 闪存对齐；勿盲目加到 21 帧以免重叠）。
+- **托盘 / HiDPI**：最小化或关闭进托盘（无任务栏占位）；PerMonitorV2 + 恢复时固定客户区；副屏引擎与防休眠可继续跑。
+- **便携包**：推荐整夹拷贝 `dist/windows-build/`（`macstatus-windows.exe` + 同目录 `usart-status.exe`，GUI 已 `+crt-static`）。
+
 ---
 
 ## 硬件与 `.gpu` 要点
 
-- 面板型号常见为 **GPU400X240_8M**；闪存预算约 **8MB**，完整包需控制体积（大字库如 `hz48.sbin` 可按需省略）。
+- 面板型号常见为 **GPU400X240_8M**；闪存预算约 **8MB**，完整包需控制体积（大字库如 `hz48.sbin` 可按需省略）。圆环 ICON 图集保持 **9 帧**（约 612×340），与主机 `ICON(xs=9,…)` 一致。
 - GpuMaker 可识别的 `.gpu` 需按 **Codex 2026-11-22** 工程模式打包（参考 `RouterScreen.gpu`）：
   - zip 内含 `temp/prj.ini.key` + `temp/prj.ini.val`（`prj.ini` 为 **GBK / CRLF**）
   - 必须带图片闪存：`temp/pic.idx`、`temp/pic.sbin`，以及页面（`src`）
@@ -54,7 +66,8 @@ macmini-status-screen/
 ├── gpu/                    # SmartLCD 工程与 raw 壁纸
 ├── dist/
 │   ├── gpu-upload/         # 可上传 MacStatus.gpu
-│   ├── windows/            # usart-status.exe、config.json、安装脚本
+│   ├── windows-build/      # 推荐便携包：GUI + 引擎（发布主目录）
+│   ├── windows/            # 旧包 / 安装脚本备份路径
 │   └── linux/              # Linux 二进制与 systemd 单元
 └── screen-preview/         # 预览与打包脚本
 ```
@@ -143,13 +156,17 @@ dist\windows\UsartStatus-GUI.bat
 
 **托盘最小化：** 点击窗口最小化或关闭按钮时，主窗口会隐藏且**不占用任务栏占位**，图标出现在任务栏最右侧通知区域（系统托盘）。左键单击 / 双击托盘图标，或右键菜单选「显示」可恢复窗口（托盘回调内直接 `ShowWindow` / `WINDOWPLACEMENT`，避免隐藏 HWND 收不到 egui 重绘）；选「退出」才真正结束程序。PE 嵌入 PerMonitorV2 DPI 清单，恢复时重申客户区 `816×536`，避免最小化→隐藏后出现极低分辨率窗口。最小化到托盘期间，串口写屏引擎与防休眠保持运行。
 
+**单实例：** 再开一次 `macstatus-windows.exe` 不会起第二进程，而是聚焦已有窗口；`usart-status.exe` 同样单实例，避免双引擎抢串口。
+
+**指标：** 环心 `%` 走 `CIRF`+`DS12`；「电池」读取 `GetSystemPowerStatus`（无电池机器显示「无」）。
+
 仅跑引擎（无 GUI）时：
 
 ```bat
-dist\windows\usart-status.exe -config dist\windows\config.json
+dist\windows-build\usart-status.exe -config dist\windows-build\gui-config.json
 ```
 
-或运行 `dist\windows\install.bat`（复制到 `%LOCALAPPDATA%\UsartStatus` 并注册登录启动）。
+或使用旧路径 `dist\windows\usart-status.exe -config dist\windows\config.json`，或运行 `dist\windows\install.bat`（复制到 `%LOCALAPPDATA%\UsartStatus` 并注册登录启动）。
 
 串口示例（CH340 等 USB 转串口）：
 
