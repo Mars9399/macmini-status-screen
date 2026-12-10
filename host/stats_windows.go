@@ -3,6 +3,7 @@
 package main
 
 import (
+	"fmt"
 	"math"
 	"net"
 	"os"
@@ -17,10 +18,11 @@ import (
 
 var (
 	kernel32                 = syscall.NewLazyDLL("kernel32.dll")
-	procGetSystemTimes       = kernel32.NewProc("GetSystemTimes")
-	procGlobalMemoryStatusEx = kernel32.NewProc("GlobalMemoryStatusEx")
-	procGetDiskFreeSpaceExW  = kernel32.NewProc("GetDiskFreeSpaceExW")
-	procGetTickCount64       = kernel32.NewProc("GetTickCount64")
+	procGetSystemTimes         = kernel32.NewProc("GetSystemTimes")
+	procGlobalMemoryStatusEx   = kernel32.NewProc("GlobalMemoryStatusEx")
+	procGetDiskFreeSpaceExW    = kernel32.NewProc("GetDiskFreeSpaceExW")
+	procGetTickCount64         = kernel32.NewProc("GetTickCount64")
+	procGetSystemPowerStatus   = kernel32.NewProc("GetSystemPowerStatus")
 
 	pdhDLL                       = syscall.NewLazyDLL("pdh.dll")
 	procPdhOpenQueryW            = pdhDLL.NewProc("PdhOpenQueryW")
@@ -89,8 +91,7 @@ func collect() sample {
 	s.cores = coresText()
 	s.pressure = pressureText(rawMem)
 	s.topText = ""
-	s.battery = 0
-	s.batText = "无"
+	s.battery, s.batText = systemBattery()
 	s.hardware = strings.TrimSpace(strings.Join([]string{
 		s.model,
 		s.cores + "核",
@@ -113,6 +114,49 @@ func pressureText(mem float64) string {
 		return "警告"
 	}
 	return "临界"
+}
+
+// SYSTEM_POWER_STATUS — BatteryFlag bit 7 (128) means no system battery.
+type systemPowerStatus struct {
+	acLineStatus        byte
+	batteryFlag         byte
+	batteryLifePercent  byte
+	systemStatusFlag    byte
+	batteryLifeTime     uint32
+	batteryFullLifeTime uint32
+}
+
+// systemBattery returns laptop/UPS charge via GetSystemPowerStatus.
+// Desktops without a battery report 0 / "无" (same as the old Python GUI).
+func systemBattery() (float64, string) {
+	var st systemPowerStatus
+	r, _, _ := procGetSystemPowerStatus.Call(uintptr(unsafe.Pointer(&st)))
+	if r == 0 {
+		return 0, "无"
+	}
+	if st.batteryFlag&0x80 != 0 {
+		return 0, "无"
+	}
+	pct := float64(st.batteryLifePercent)
+	if st.batteryLifePercent == 255 {
+		pct = 0
+	}
+	if pct < 0 {
+		pct = 0
+	}
+	if pct > 100 {
+		pct = 100
+	}
+	plug := "电池"
+	switch st.acLineStatus {
+	case 1:
+		plug = "充电"
+	case 0:
+		plug = "电池"
+	default:
+		plug = "电池"
+	}
+	return pct, fmt.Sprintf("%s %.0f%%", plug, pct)
 }
 
 func smoothPercents(cpu, mem, disk, net, swap float64) (float64, float64, float64, float64, float64) {

@@ -242,8 +242,9 @@ impl Sampler {
             s.top.clear();
         }
 
-        s.battery = 0.0;
-        s.battery_text = "无".into();
+        let (bat_pct, bat_text) = system_battery();
+        s.battery = bat_pct;
+        s.battery_text = bat_text;
         s.hardware = format!(
             "{}  ·  {}核  ·  {}  ·  磁盘 {:.0}%",
             s.model,
@@ -253,6 +254,58 @@ impl Sampler {
         );
         s
     }
+}
+
+/// Laptop/UPS charge via GetSystemPowerStatus. No pack → 0% / "无".
+#[cfg(windows)]
+fn system_battery() -> (f32, String) {
+    #[repr(C)]
+    struct SystemPowerStatus {
+        ac_line_status: u8,
+        battery_flag: u8,
+        battery_life_percent: u8,
+        system_status_flag: u8,
+        battery_life_time: u32,
+        battery_full_life_time: u32,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetSystemPowerStatus(status: *mut SystemPowerStatus) -> i32;
+    }
+
+    let mut st = SystemPowerStatus {
+        ac_line_status: 0,
+        battery_flag: 0,
+        battery_life_percent: 255,
+        system_status_flag: 0,
+        battery_life_time: 0,
+        battery_full_life_time: 0,
+    };
+    unsafe {
+        if GetSystemPowerStatus(&mut st) == 0 {
+            return (0.0, "无".into());
+        }
+    }
+    // Bit 7: no system battery (typical desktop).
+    if st.battery_flag & 0x80 != 0 {
+        return (0.0, "无".into());
+    }
+    let mut pct = st.battery_life_percent as f32;
+    if st.battery_life_percent == 255 {
+        pct = 0.0;
+    }
+    pct = pct.clamp(0.0, 100.0);
+    let plug = match st.ac_line_status {
+        1 => "充电",
+        _ => "电池",
+    };
+    (pct, format!("{plug} {pct:.0}%"))
+}
+
+#[cfg(not(windows))]
+fn system_battery() -> (f32, String) {
+    (0.0, "无".into())
 }
 
 fn disk_c_percent(disks: &Disks) -> f32 {
