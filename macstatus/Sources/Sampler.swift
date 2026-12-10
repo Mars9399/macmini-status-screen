@@ -11,10 +11,23 @@ final class Sampler {
     private var lastTime = Date()
     private var lastProcs: [Int32: UInt64] = [:]
     private var primed = false
+    /// First host_processor_info read only primes counters; never treat it as load.
+    private var cpuPrimed = false
+    private var smoothCPU = 0.0
+    private var smoothGPU = 0.0
+    private var smoothMem = 0.0
+    private var smoothDisk = 0.0
+    private var smoothNet = 0.0
+    private var smoothSwap = 0.0
+    private var smoothCPUReady = false
+    private var smoothOtherReady = false
     private let batteryLock = NSLock()
     private var batteryCache: [PeripheralBattery] = []
     private var batteryFetched = Date.distantPast
     private var batteryLoading = false
+
+    /// Light EMA — lower alpha keeps ring arcs from chattering across fine frames.
+    private static let smoothAlpha = 0.38
 
     func sample() -> Snapshot {
         let now = Date()
@@ -26,7 +39,8 @@ final class Sampler {
         snap.coresCount = Int(sysctlInt("hw.ncpu") ?? 0)
 
         let ticks = cpuTicks()
-        if !lastCPU.isEmpty, ticks.count == lastCPU.count {
+        var rawCPU: Double?
+        if cpuPrimed, !lastCPU.isEmpty, ticks.count == lastCPU.count {
             var values: [Double] = []
             for i in 0..<ticks.count {
                 let du = delta(ticks[i].0, lastCPU[i].0)
@@ -38,13 +52,14 @@ final class Sampler {
                 values.append(busy)
             }
             snap.cores = values.map { ($0 * 10).rounded() / 10 }
-            snap.cpu = values.isEmpty ? 0 : values.reduce(0, +) / Double(values.count)
+            rawCPU = values.isEmpty ? 0 : values.reduce(0, +) / Double(values.count)
         }
         lastCPU = ticks
+        cpuPrimed = true
 
         fillMemory(&snap)
         fillDisk(&snap)
-        snap.gpu = gpuUtilization()
+        let rawGPU = gpuUtilization()
         fillNetwork(&snap, dt: dt)
         fillDiskIO(&snap, dt: dt)
         fillLoad(&snap)
@@ -53,6 +68,46 @@ final class Sampler {
         snap.ip = primaryIPv4() ?? "—"
         snap.batteries = peripheralBatteries()
         snap.hdmi = hdmiConnected()
+
+        // Gauge percents: smooth after the first *interval* CPU sample so a
+        // lifetime/prime tick (~idle floor near 12% on some hosts) never seeds EMA.
+        let rawMem = snap.memPercent
+        let rawDisk = snap.diskPercent
+        let rawNet = snap.netPercent
+        let rawSwap = snap.swapPercent
+        if !smoothOtherReady {
+            smoothGPU = rawGPU
+            smoothMem = rawMem
+            smoothDisk = rawDisk
+            smoothNet = rawNet
+            smoothSwap = rawSwap
+            smoothOtherReady = true
+        } else {
+            let a = Self.smoothAlpha
+            smoothGPU = smoothGPU * (1 - a) + rawGPU * a
+            smoothMem = smoothMem * (1 - a) + rawMem * a
+            smoothDisk = smoothDisk * (1 - a) + rawDisk * a
+            smoothNet = smoothNet * (1 - a) + rawNet * a
+            smoothSwap = smoothSwap * (1 - a) + rawSwap * a
+        }
+        if let rawCPU {
+            if !smoothCPUReady {
+                smoothCPU = rawCPU
+                smoothCPUReady = true
+            } else {
+                let a = Self.smoothAlpha
+                smoothCPU = smoothCPU * (1 - a) + rawCPU * a
+            }
+            snap.cpu = min(100, max(0, smoothCPU))
+        } else {
+            snap.cpu = 0
+        }
+        snap.gpu = min(100, max(0, smoothGPU))
+        snap.memPercent = min(100, max(0, smoothMem))
+        snap.diskPercent = min(100, max(0, smoothDisk))
+        snap.netPercent = min(100, max(0, smoothNet))
+        snap.swapPercent = min(100, max(0, smoothSwap))
+
         let chip = sysctlString("machdep.cpu.brand_string") ?? snap.model
         snap.hardwareLine = [chip, "\(snap.coresCount)核", snap.memTotal, "磁盘 \(snap.diskUsed)"]
             .filter { !$0.isEmpty }

@@ -3,9 +3,12 @@
 
 Each sheet is picture 7–12. Columns are 9 load frames (0%…100%).
 Rows are the five fixed slots: CPU, GPU, 内存, 硬盘, 网络.
+Keep sheets at 612×340 (9×68) so they match GPU400X240_8M flash and the
+host ICON(xs=9, ys=5) call. Wider atlases (e.g. 21 frames / 1428px) cause
+mis-sliced overlapping rings when flash and software disagree.
 Cells are cropped from that wallpaper, then only the arc is painted at 4×
 and downsampled. Live percent text is drawn by the host (PS16 / egui) so
-readouts track Task Manager instead of discrete baked 0/12/25… labels.
+readouts track Activity Monitor / Task Manager instead of baked 0/12/25… labels.
 """
 
 from __future__ import annotations

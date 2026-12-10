@@ -248,7 +248,11 @@ struct DesktopView: View {
                     .trim(from: 0, to: min(1, max(0, pct / 100)))
                     .stroke(color, style: StrokeStyle(lineWidth: 4, lineCap: .round))
                     .rotationEffect(.degrees(-90))
-                Text("\(Int(pct))").font(.system(size: 11, weight: .semibold)).monospacedDigit()
+                Text("\(Int(pct.rounded()))")
+                    .font(.system(size: 11, weight: .semibold))
+                    .monospacedDigit()
+                    .foregroundStyle(.white)
+                    .shadow(color: .black.opacity(0.75), radius: 1.2, y: 0.5)
             }
             .frame(width: 36, height: 36)
             Text(title).font(.system(size: 10)).foregroundStyle(.secondary)
