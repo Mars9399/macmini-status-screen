@@ -42,7 +42,7 @@ pub const METRICS: &[MetricDef] = &[
     MetricDef { key: "disk", title: "硬盘", can_gauge: true },
     MetricDef { key: "net", title: "网络", can_gauge: true },
     MetricDef { key: "swap", title: "交换", can_gauge: true },
-    MetricDef { key: "battery", title: "外设电池", can_gauge: true },
+    MetricDef { key: "battery", title: "电池", can_gauge: true },
     MetricDef { key: "host", title: "主机名", can_gauge: false },
     MetricDef { key: "model", title: "型号", can_gauge: false },
     MetricDef { key: "uptime", title: "运行时间", can_gauge: false },

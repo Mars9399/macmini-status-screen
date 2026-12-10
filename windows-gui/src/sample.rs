@@ -35,6 +35,7 @@ pub struct Sample {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SampleNeed {
     pub top: bool,
+    pub gpu: bool,
 }
 
 pub struct Sampler {
@@ -158,12 +159,15 @@ impl Sampler {
             s.cpu = self.sys.global_cpu_usage().clamp(0.0, 100.0);
         }
 
-        s.gpu = self
-            .gpu
-            .lock()
-            .map(|g| *g)
-            .unwrap_or(0.0)
-            .clamp(0.0, 100.0);
+        s.gpu = if need.gpu {
+            self.gpu
+                .lock()
+                .map(|g| *g)
+                .unwrap_or(0.0)
+                .clamp(0.0, 100.0)
+        } else {
+            0.0
+        };
 
         let total = self.sys.total_memory().max(1) as f32;
         let used = self.sys.used_memory() as f32;
@@ -238,8 +242,9 @@ impl Sampler {
             s.top.clear();
         }
 
-        s.battery = 0.0;
-        s.battery_text = "无".into();
+        let (bat_pct, bat_text) = system_battery();
+        s.battery = bat_pct;
+        s.battery_text = bat_text;
         s.hardware = format!(
             "{}  ·  {}核  ·  {}  ·  磁盘 {:.0}%",
             s.model,
@@ -249,6 +254,58 @@ impl Sampler {
         );
         s
     }
+}
+
+/// Laptop/UPS charge via GetSystemPowerStatus. No pack → 0% / "无".
+#[cfg(windows)]
+fn system_battery() -> (f32, String) {
+    #[repr(C)]
+    struct SystemPowerStatus {
+        ac_line_status: u8,
+        battery_flag: u8,
+        battery_life_percent: u8,
+        system_status_flag: u8,
+        battery_life_time: u32,
+        battery_full_life_time: u32,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetSystemPowerStatus(status: *mut SystemPowerStatus) -> i32;
+    }
+
+    let mut st = SystemPowerStatus {
+        ac_line_status: 0,
+        battery_flag: 0,
+        battery_life_percent: 255,
+        system_status_flag: 0,
+        battery_life_time: 0,
+        battery_full_life_time: 0,
+    };
+    unsafe {
+        if GetSystemPowerStatus(&mut st) == 0 {
+            return (0.0, "无".into());
+        }
+    }
+    // Bit 7: no system battery (typical desktop).
+    if st.battery_flag & 0x80 != 0 {
+        return (0.0, "无".into());
+    }
+    let mut pct = st.battery_life_percent as f32;
+    if st.battery_life_percent == 255 {
+        pct = 0.0;
+    }
+    pct = pct.clamp(0.0, 100.0);
+    let plug = match st.ac_line_status {
+        1 => "充电",
+        _ => "电池",
+    };
+    (pct, format!("{plug} {pct:.0}%"))
+}
+
+#[cfg(not(windows))]
+fn system_battery() -> (f32, String) {
+    (0.0, "无".into())
 }
 
 fn disk_c_percent(disks: &Disks) -> f32 {
@@ -285,16 +342,26 @@ fn pick_top_process(sys: &System) -> String {
 fn gpu_refresh_loop(slot: Arc<Mutex<f32>>) {
     // Probe once whether nvidia-smi exists so we do not spawn it every cycle on miss.
     let has_nvidia = nvidia_gpu().is_some();
+    #[cfg(windows)]
+    let mut pdh = NativeGpuPdh::open();
     loop {
         let pct = if has_nvidia {
             nvidia_gpu().unwrap_or(0.0)
         } else {
-            pdh_gpu_3d()
+            #[cfg(windows)]
+            {
+                pdh.as_mut().map(|p| p.sample()).unwrap_or(0.0)
+            }
+            #[cfg(not(windows))]
+            {
+                0.0
+            }
         };
         if let Ok(mut g) = slot.lock() {
             *g = pct;
         }
-        thread::sleep(Duration::from_secs(2));
+        // Status rings do not need sub-2s GPU churn; keep the sampler near-idle.
+        thread::sleep(Duration::from_secs(3));
     }
 }
 
@@ -315,21 +382,139 @@ fn nvidia_gpu() -> Option<f32> {
     line.parse::<f32>().ok().map(|v| v.clamp(0.0, 100.0))
 }
 
-fn pdh_gpu_3d() -> f32 {
-    // Get-Counter is ~1–2s on this machine — must never run on the egui thread.
-    let ps = "(Get-Counter '\\GPU Engine(*engtype_3D*)\\Utilization Percentage' -ErrorAction SilentlyContinue).CounterSamples | Measure-Object -Property CookedValue -Maximum | Select-Object -ExpandProperty Maximum";
-    let mut cmd = std::process::Command::new("powershell");
-    cmd.args(["-NoProfile", "-NonInteractive", "-Command", ps]);
-    #[cfg(windows)]
-    cmd.creation_flags(0x0800_0000);
-    let Ok(out) = cmd.output() else {
-        return 0.0;
-    };
-    let text = String::from_utf8_lossy(&out.stdout);
-    text.trim()
-        .parse::<f32>()
-        .unwrap_or(0.0)
-        .clamp(0.0, 100.0)
+/// In-process PDH for Task Manager-style 3D GPU util — never spawn PowerShell.
+#[cfg(windows)]
+struct NativeGpuPdh {
+    query: isize,
+    counter: isize,
+    primed: bool,
+}
+
+#[cfg(windows)]
+impl NativeGpuPdh {
+    fn open() -> Option<Self> {
+        unsafe {
+            let mut query: isize = 0;
+            if PdhOpenQueryW(std::ptr::null(), 0, &mut query) != 0 || query == 0 {
+                return None;
+            }
+            let path: Vec<u16> = "\\GPU Engine(*engtype_3D*)\\Utilization Percentage\0"
+                .encode_utf16()
+                .collect();
+            let mut counter: isize = 0;
+            if PdhAddEnglishCounterW(query, path.as_ptr(), 0, &mut counter) != 0 || counter == 0 {
+                let _ = PdhCloseQuery(query);
+                return None;
+            }
+            Some(Self {
+                query,
+                counter,
+                primed: false,
+            })
+        }
+    }
+
+    fn sample(&mut self) -> f32 {
+        unsafe {
+            let mut status = PdhCollectQueryData(self.query);
+            if !self.primed {
+                self.primed = true;
+                thread::sleep(Duration::from_millis(200));
+                status = PdhCollectQueryData(self.query);
+            }
+            let _ = status;
+
+            let mut buf_size: u32 = 0;
+            let mut item_count: u32 = 0;
+            let mut r = PdhGetFormattedCounterArrayW(
+                self.counter,
+                PDH_FMT_DOUBLE,
+                &mut buf_size,
+                &mut item_count,
+                std::ptr::null_mut(),
+            );
+            if r != PDH_MORE_DATA && r != 0 {
+                return 0.0;
+            }
+            if buf_size == 0 || item_count == 0 {
+                return 0.0;
+            }
+            let mut buf = vec![0u8; buf_size as usize];
+            r = PdhGetFormattedCounterArrayW(
+                self.counter,
+                PDH_FMT_DOUBLE,
+                &mut buf_size,
+                &mut item_count,
+                buf.as_mut_ptr(),
+            );
+            if r != 0 || item_count == 0 {
+                return 0.0;
+            }
+            let mut max = 0.0_f64;
+            let item_size = std::mem::size_of::<PdhFmtCounterValueItem>().max(1);
+            // Bound by buffer — a garbage item_count must never spin forever.
+            let n = (item_count as usize)
+                .min(buf_size as usize / item_size)
+                .min(4096);
+            for i in 0..n {
+                let item =
+                    &*(buf.as_ptr().add(i * item_size) as *const PdhFmtCounterValueItem);
+                if item.c_status != 0 {
+                    continue;
+                }
+                if item.double_value.is_finite() && item.double_value > max {
+                    max = item.double_value;
+                }
+            }
+            max.clamp(0.0, 100.0) as f32
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for NativeGpuPdh {
+    fn drop(&mut self) {
+        unsafe {
+            if self.query != 0 {
+                let _ = PdhCloseQuery(self.query);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct PdhFmtCounterValueItem {
+    sz_name: *const u16,
+    c_status: u32,
+    _pad: u32,
+    double_value: f64,
+}
+
+#[cfg(windows)]
+const PDH_FMT_DOUBLE: u32 = 0x0000_0200;
+#[cfg(windows)]
+const PDH_MORE_DATA: u32 = 0x8000_07D2;
+
+#[cfg(windows)]
+#[link(name = "pdh")]
+extern "system" {
+    fn PdhOpenQueryW(data_source: *const u16, user_data: usize, query: *mut isize) -> u32;
+    fn PdhAddEnglishCounterW(
+        query: isize,
+        counter_path: *const u16,
+        user_data: usize,
+        counter: *mut isize,
+    ) -> u32;
+    fn PdhCollectQueryData(query: isize) -> u32;
+    fn PdhGetFormattedCounterArrayW(
+        counter: isize,
+        format: u32,
+        buffer_size: *mut u32,
+        item_count: *mut u32,
+        item_buffer: *mut u8,
+    ) -> u32;
+    fn PdhCloseQuery(query: isize) -> u32;
 }
 
 fn detect_link_bps() -> u64 {

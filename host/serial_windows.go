@@ -87,7 +87,13 @@ func openPort(name string) (*port, error) {
 		procCloseHandle.Call(uintptr(handle))
 		return nil, callErr
 	}
-	timeouts := commTimeouts{readTotalConstant: 20, writeTotalConstant: 200}
+	// Let ReadFile block up to readTotalConstant instead of a tight 8ms poll loop.
+	timeouts := commTimeouts{
+		readInterval:        0xFFFFFFFF, // MAXDWORD: return as soon as any byte arrives
+		readTotalMultiplier: 0,
+		readTotalConstant:   40,
+		writeTotalConstant:  200,
+	}
 	procSetCommTimeouts.Call(uintptr(handle), uintptr(unsafe.Pointer(&timeouts)))
 	procEscapeCommFunction.Call(uintptr(handle), 6) // CLRDTR
 	procEscapeCommFunction.Call(uintptr(handle), 4) // CLRRTS
@@ -126,10 +132,16 @@ func (p *port) readSome(buf []byte, wait time.Duration) (int, error) {
 		if ok == 0 && err != syscall.Errno(0) {
 			return 0, err
 		}
-		if time.Now().After(deadline) {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
 			return 0, nil
 		}
-		time.Sleep(8 * time.Millisecond)
+		// ReadFile already waited ~40ms; coarse sleep avoids busy-wait CPU.
+		sleep := 25 * time.Millisecond
+		if remaining < sleep {
+			sleep = remaining
+		}
+		time.Sleep(sleep)
 	}
 }
 

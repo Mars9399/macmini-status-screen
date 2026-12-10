@@ -228,6 +228,21 @@ impl TrayController {
         self.hidden.load(Ordering::SeqCst)
     }
 
+    /// Another process (second-launch focus) may have ShowWindow'd us while
+    /// `hidden` was still true — adopt the Win32 visible state.
+    pub fn sync_from_win32(&self) -> bool {
+        if !self.hidden.load(Ordering::SeqCst) {
+            return false;
+        }
+        let visible = unsafe { IsWindowVisible(self.hwnd) != 0 };
+        if visible {
+            self.hidden.store(false, Ordering::SeqCst);
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn quit_requested(&self) -> bool {
         self.quit_requested.load(Ordering::SeqCst)
     }

@@ -379,7 +379,7 @@ func (p *panel) showRingIcon(key string, row, cx, cy int, percent float64) bool 
 	delete(p.ringPend, cacheKey)
 	p.ringIcons = true
 	// Force hub label redraw — ICON cells may still carry baked 0/12/25… text from
-	// older flash images; paintRingPercent clears that with a wallpaper restore.
+	// older flash images; paintRingPercent clears that with CIRF + DS12.
 	delete(p.glyphs, key+"v")
 	return true
 }
