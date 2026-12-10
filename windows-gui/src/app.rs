@@ -8,6 +8,9 @@ use eframe::egui::{self, Color32, Pos2, Rect, Rounding, Sense, Stroke, Vec2};
 use egui::epaint::{CircleShape, PathShape, RectShape};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const PANEL_W: f32 = 400.0;
@@ -70,6 +73,8 @@ pub struct MacStatusApp {
     /// Windows notification-area controller (minimize / close → tray).
     #[cfg(windows)]
     tray: Option<TrayController>,
+    /// Slow UI wake thread flag — true while HWND is tray-hidden (near-idle).
+    tray_idle: Arc<AtomicBool>,
 }
 
 impl MacStatusApp {
@@ -85,6 +90,20 @@ impl MacStatusApp {
         }
         set_prevent_sleep(prefs.prevent_sleep);
         let engine_missing = !paths.engine_exe.exists();
+        let tray_idle = Arc::new(AtomicBool::new(false));
+        // Wake egui from a sleeper thread — do NOT call request_repaint_after every
+        // update() on Windows (historically re-entered the redraw path and burned a core).
+        {
+            let ctx = cc.egui_ctx.clone();
+            let idle = Arc::clone(&tray_idle);
+            let _ = thread::Builder::new()
+                .name("ui-wake".into())
+                .spawn(move || loop {
+                    let secs = if idle.load(Ordering::Relaxed) { 30 } else { 1 };
+                    thread::sleep(Duration::from_secs(secs));
+                    ctx.request_repaint();
+                });
+        }
         let mut app = Self {
             pic_dir: paths.pic_dir.clone(),
             engine: Engine::new(&paths),
@@ -113,6 +132,7 @@ impl MacStatusApp {
             marquee_scroll: 0,
             #[cfg(windows)]
             tray: TrayController::try_new(cc, cc.egui_ctx.clone()),
+            tray_idle,
         };
         app.reshuffle_inks();
         app.ensure_wallpaper(&cc.egui_ctx);
@@ -124,6 +144,7 @@ impl MacStatusApp {
     fn sample_need(&self) -> SampleNeed {
         SampleNeed {
             top: self.prefs.style("top") != ShowAs::Off,
+            gpu: self.prefs.style("gpu") != ShowAs::Off,
         }
     }
 
@@ -413,13 +434,18 @@ impl MacStatusApp {
                 let arc_r = r - stroke_px * 0.5;
                 paint_arc(&painter, center, arc_r, frac, color, stroke_px);
             }
-            // Always paint live % — ICON sheets are arc-only (old sheets may still bake 0/12/25…).
+            // Live % on a solid hub disc (matches panel CIRF+DS12; arc-only ICON sheets).
+            painter.add(CircleShape::filled(
+                center,
+                (r - stroke_px - 2.0).max(8.0),
+                CHROME_SOLID,
+            ));
             painter.text(
                 center,
                 egui::Align2::CENTER_CENTER,
                 &label,
                 egui::FontId::proportional(13.0),
-                color,
+                Color32::from_rgb(232, 236, 240),
             );
             // Caption floats on wallpaper (PS16 equivalent) — no chip.
             painter.text(
@@ -606,7 +632,14 @@ impl eframe::App for MacStatusApp {
         #[cfg(windows)]
         self.handle_tray(ctx);
 
-        if self.last_tick.elapsed() >= Duration::from_millis(1000) {
+        #[cfg(windows)]
+        let tray_hidden = self.tray.as_ref().map(|t| t.is_hidden()).unwrap_or(false);
+        #[cfg(not(windows))]
+        let tray_hidden = false;
+        self.tray_idle.store(tray_hidden, Ordering::Relaxed);
+
+        // Tray-hidden: panel engine keeps running alone; freeze desktop sample/paint.
+        if !tray_hidden && self.last_tick.elapsed() >= Duration::from_millis(1000) {
             let need = self.sample_need();
             self.sample = self.sampler.tick(need);
             self.last_tick = Instant::now();
@@ -624,16 +657,33 @@ impl eframe::App for MacStatusApp {
             if self.prefs.wallpaper_auto && self.last_wall.elapsed() >= Duration::from_secs(secs) {
                 self.rotate_wallpaper(false);
             }
+        } else if tray_hidden && self.display_on {
+            // Still notice an engine exit while hidden (cheap poll, rare wake).
+            if self.last_tick.elapsed() >= Duration::from_secs(5) {
+                self.last_tick = Instant::now();
+                if !self.engine.is_running() {
+                    self.display_on = false;
+                    let detail = self
+                        .engine
+                        .last_error_log()
+                        .unwrap_or_else(|| "引擎已退出（串口断开或启动失败）".into());
+                    self.panel_status = Some(format!("副屏已关闭: {detail}"));
+                }
+            }
         }
+
+        // Settings: light extra cadence via request_repaint_after only while open.
+        // Visible idle wake comes from the ui-wake sleeper thread (not every-frame after).
+        if self.show_settings && !tray_hidden {
+            ctx.request_repaint_after(Duration::from_millis(200));
+        }
+
+        if tray_hidden {
+            // Hidden HWND: skip wallpaper/panel paint — nothing is on screen.
+            return;
+        }
+
         self.ensure_wallpaper(ctx);
-        // Metrics + marquee advance at 1 Hz; avoid a 5 Hz egui wake that burns CPU.
-        // Settings keep a slightly snappier cadence for controls.
-        let repaint = if self.show_settings {
-            Duration::from_millis(200)
-        } else {
-            Duration::from_millis(1000)
-        };
-        ctx.request_repaint_after(repaint);
 
         egui::CentralPanel::default()
             .frame(egui::Frame::none().fill(Color32::from_rgb(12, 16, 20)))

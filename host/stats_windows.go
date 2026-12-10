@@ -3,6 +3,7 @@
 package main
 
 import (
+	"math"
 	"net"
 	"os"
 	"os/exec"
@@ -20,7 +21,36 @@ var (
 	procGlobalMemoryStatusEx = kernel32.NewProc("GlobalMemoryStatusEx")
 	procGetDiskFreeSpaceExW  = kernel32.NewProc("GetDiskFreeSpaceExW")
 	procGetTickCount64       = kernel32.NewProc("GetTickCount64")
+
+	pdhDLL                       = syscall.NewLazyDLL("pdh.dll")
+	procPdhOpenQueryW            = pdhDLL.NewProc("PdhOpenQueryW")
+	procPdhAddEnglishCounterW    = pdhDLL.NewProc("PdhAddEnglishCounterW")
+	procPdhCollectQueryData      = pdhDLL.NewProc("PdhCollectQueryData")
+	procPdhGetFormattedCounterArrayW = pdhDLL.NewProc("PdhGetFormattedCounterArrayW")
+	procPdhCloseQuery            = pdhDLL.NewProc("PdhCloseQuery")
 )
+
+const (
+	pdhFmtDouble   = 0x00000200
+	pdhMoreData    = 0x800007D2
+	pdhInvalidData = 0xC0000BC6
+)
+
+// PDH_FMT_COUNTERVALUE_ITEM_W on amd64: name ptr + CStatus + pad + double.
+type pdhFmtCounterValueItem struct {
+	szName      *uint16
+	cStatus     uint32
+	_pad        uint32
+	doubleValue float64
+}
+
+type gpuPDH struct {
+	query   uintptr
+	counter uintptr
+	primed  bool
+}
+
+var gpuPDHState gpuPDH
 
 var prevIdle, prevKernel, prevUser uint64
 var cpuPrimed bool
@@ -428,7 +458,8 @@ func gpuRefreshLoop() {
 		gpuCached = pct
 		gpuAt = time.Now()
 		gpuMu.Unlock()
-		time.Sleep(2 * time.Second)
+		// 3s is enough for a status ring; avoids near-continuous PDH collect.
+		time.Sleep(3 * time.Second)
 	}
 }
 
@@ -471,21 +502,102 @@ func nvidiaGPU() (float64, bool) {
 	return v, true
 }
 
-func pdhGPU3D() float64 {
-	// Max of 3D engine util — same basis Task Manager's primary GPU tile uses.
-	ps := `(Get-Counter '\GPU Engine(*engtype_3D*)\Utilization Percentage' -ErrorAction SilentlyContinue).CounterSamples | Measure-Object -Property CookedValue -Maximum | Select-Object -ExpandProperty Maximum`
-	cmd := exec.Command("powershell", "-NoProfile", "-NonInteractive", "-Command", ps)
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
-	out, err := cmd.Output()
+func ensureGPUPDH() bool {
+	if gpuPDHState.query != 0 {
+		return true
+	}
+	var query uintptr
+	r, _, _ := procPdhOpenQueryW.Call(0, 0, uintptr(unsafe.Pointer(&query)))
+	if r != 0 || query == 0 {
+		return false
+	}
+	path, err := syscall.UTF16PtrFromString(`\GPU Engine(*engtype_3D*)\Utilization Percentage`)
 	if err != nil {
+		procPdhCloseQuery.Call(query)
+		return false
+	}
+	var counter uintptr
+	r, _, _ = procPdhAddEnglishCounterW.Call(query, uintptr(unsafe.Pointer(path)), 0, uintptr(unsafe.Pointer(&counter)))
+	if r != 0 || counter == 0 {
+		procPdhCloseQuery.Call(query)
+		return false
+	}
+	gpuPDHState.query = query
+	gpuPDHState.counter = counter
+	return true
+}
+
+func pdhGPU3D() float64 {
+	// In-process PDH — never spawn PowerShell Get-Counter (was ~1–2s CPU every cycle).
+	if !ensureGPUPDH() {
 		return 0
 	}
-	v, err := strconv.ParseFloat(strings.TrimSpace(string(out)), 64)
-	if err != nil || v < 0 {
+	r, _, _ := procPdhCollectQueryData.Call(gpuPDHState.query)
+	if !gpuPDHState.primed {
+		gpuPDHState.primed = true
+		// Rate counters need a second sample after a short interval.
+		time.Sleep(200 * time.Millisecond)
+		r, _, _ = procPdhCollectQueryData.Call(gpuPDHState.query)
+	}
+	if r != 0 && r != pdhInvalidData {
+		// Keep query; next loop may succeed.
+	}
+	var bufSize, itemCount uint32
+	r, _, _ = procPdhGetFormattedCounterArrayW.Call(
+		gpuPDHState.counter,
+		pdhFmtDouble,
+		uintptr(unsafe.Pointer(&bufSize)),
+		uintptr(unsafe.Pointer(&itemCount)),
+		0,
+	)
+	if r != pdhMoreData && r != 0 {
 		return 0
 	}
-	if v > 100 {
-		return 100
+	if bufSize == 0 || itemCount == 0 {
+		return 0
 	}
-	return v
+	buf := make([]byte, bufSize)
+	r, _, _ = procPdhGetFormattedCounterArrayW.Call(
+		gpuPDHState.counter,
+		pdhFmtDouble,
+		uintptr(unsafe.Pointer(&bufSize)),
+		uintptr(unsafe.Pointer(&itemCount)),
+		uintptr(unsafe.Pointer(&buf[0])),
+	)
+	if r != 0 || itemCount == 0 {
+		return 0
+	}
+	max := 0.0
+	itemSize := unsafe.Sizeof(pdhFmtCounterValueItem{})
+	if itemSize == 0 {
+		return 0
+	}
+	// Bound by buffer — a garbage itemCount must never spin forever.
+	n := itemCount
+	if maxN := uint32(len(buf)) / uint32(itemSize); n > maxN {
+		n = maxN
+	}
+	if n > 4096 {
+		n = 4096
+	}
+	for i := uint32(0); i < n; i++ {
+		item := (*pdhFmtCounterValueItem)(unsafe.Pointer(&buf[uintptr(i)*itemSize]))
+		if item.cStatus != 0 {
+			continue
+		}
+		v := item.doubleValue
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			continue
+		}
+		if v > max {
+			max = v
+		}
+	}
+	if max < 0 {
+		max = 0
+	}
+	if max > 100 {
+		max = 100
+	}
+	return max
 }
