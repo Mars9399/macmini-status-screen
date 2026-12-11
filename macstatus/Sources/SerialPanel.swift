@@ -283,11 +283,14 @@ final class SerialPanel {
             return
         }
         if let prev = glyphs[id] {
-            let clearW = max(prev.w, field)
+            // Union of old/new rects — centered captions shift x when the title width changes.
+            let left = min(prev.x, x)
+            let right = max(prev.x + prev.w, x + field)
+            let clearH = max(prev.h, size)
             if transparent {
-                restoreWallpaper(x: min(prev.x, x), y: prev.y, w: clearW + abs(prev.x - x), h: max(prev.h, size))
+                restoreWallpaper(x: left, y: prev.y, w: max(1, right - left), h: clearH)
             } else {
-                go("BOXF(\(prev.x),\(prev.y),\(prev.x + clearW),\(prev.y + prev.h - 1),\(prev.bg));")
+                go("BOXF(\(left),\(prev.y),\(right),\(prev.y + clearH - 1),\(prev.bg));")
             }
         }
         if !shown.isEmpty {
@@ -341,6 +344,8 @@ final class SerialPanel {
 
         let cursor = 168
         let cy = 88
+        // Match host/draw.go: visual ring radius 32 → caption sits at cy+radius+4.
+        let ringRadius = 32
         let gauges = gaugeItems(snap)
         let holes = gaugeHoles(gauges.count)
         for (index, item) in gauges.enumerated() {
@@ -352,7 +357,11 @@ final class SerialPanel {
             // Live hub % even if ICON retries later — sheets are arc-only.
             let label = String(format: "%.0f%%", item.pct)
             paintRingPercent(key: item.key, cx: cx, cy: cy, value: label, color: ink(item.key, label: false))
-            put("cap-\(item.key)", item.title, x: cx - 32, y: cy + 36, maxW: 64, color: ink(item.key, label: true), size: 12, bg: 9)
+            // Center caption under the ring (Windows: cx - width(title)/2). Do not left-align
+            // into a fixed cx-32 slot — short titles like "CPU" then sit left of the hub.
+            let title = item.title
+            let capX = cx - width(title, size: 12) / 2
+            put("cap-\(item.key)", title, x: capX, y: cy + ringRadius + 4, maxW: 48, color: ink(item.key, label: true), size: 12, bg: 9)
         }
 
         let rows = textItems(snap)
