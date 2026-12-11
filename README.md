@@ -25,6 +25,7 @@ Mars Xu 的 Mac mini 状态副屏项目：主机通过 **USART 串口** 驱动 S
 - **单实例**：`macstatus-windows` / `usart-status` 各用命名互斥；二次启动 GUI 会聚焦已有窗口（含托盘恢复），二次引擎直接退出以免抢串口。
 - **电池环**：Windows 经 `GetSystemPowerStatus` 读系统电量；设定项为「电池」（非 Mac BLE 外设列表）。
 - **环心数字**：ICON 弧表 + 同平面 `CIRF` hub + `DS12` 实时 `%`（勿再用 layer-1 `PS12`，否则字被盖住）。
+- **圆环 caption**：副屏项目改设后标签用同平面 `DS12` + GBK（含「电池」等）；引擎热重载 gauges/texts，设定「应用」仅在串口变更时重启引擎。
 - **Mac 圆环**：负载 EMA 平滑；图集 **9 帧 / 612×340**（与 GPU400X240_8M 闪存对齐；勿盲目加到 21 帧以免重叠）。
 - **托盘 / HiDPI**：最小化或关闭进托盘（无任务栏占位）；PerMonitorV2 + 恢复时固定客户区；副屏引擎与防休眠可继续跑。
 - **便携包**：推荐整夹拷贝 `dist/windows-build/`（`macstatus-windows.exe` + 同目录 `usart-status.exe`，GUI 已 `+crt-static`）。
@@ -158,7 +159,7 @@ dist\windows\UsartStatus-GUI.bat
 
 **单实例：** 再开一次 `macstatus-windows.exe` 不会起第二进程，而是聚焦已有窗口；`usart-status.exe` 同样单实例，避免双引擎抢串口。
 
-**指标：** 环心 `%` 走 `CIRF`+`DS12`；「电池」读取 `GetSystemPowerStatus`（无电池机器显示「无」）。
+**指标：** 环心 `%` 走 `CIRF`+`DS12`；圆环下方 caption 同平面 `DS12`（GBK，含「电池」）；「电池」读取 `GetSystemPowerStatus`（无电池机器显示「无」）。改副屏项目后引擎热重载布局，不必整进程重启。
 
 仅跑引擎（无 GUI）时：
 
