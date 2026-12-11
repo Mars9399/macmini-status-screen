@@ -46,7 +46,7 @@ func main() {
 	nextWall := time.Now().Add(wallEvery)
 	rng := rand.New(rand.NewSource(time.Now().UnixNano()))
 	for {
-		// Hot-reload wallpaper prefs from config so GUI can update without full restart.
+		// Hot-reload wallpaper + gauge/text layout from config so GUI can update without full restart.
 		externalWall := false
 		if latest := peekWallpaper(*path); latest != nil {
 			cfg.WallpaperAuto = latest.WallpaperAuto
@@ -60,6 +60,12 @@ func main() {
 				view.showPicture(cfg.Wallpaper)
 				nextWall = time.Now().Add(wallEvery)
 				externalWall = true
+			}
+			newGauges, newTexts := limitGauges(latest.Gauges, latest.Texts)
+			if !sameStrings(newGauges, cfg.Gauges) || !sameStrings(newTexts, cfg.Texts) {
+				cfg.Gauges, cfg.Texts = newGauges, newTexts
+				// Match Mac layoutChanged: wipe caches + repaint wallpaper so captions remap.
+				view.resetLayout(true)
 			}
 		}
 		// Headless auto-rotate when GUI is not driving the change this tick.
@@ -205,4 +211,16 @@ func contains(list []string, key string) bool {
 		}
 	}
 	return false
+}
+
+func sameStrings(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }
