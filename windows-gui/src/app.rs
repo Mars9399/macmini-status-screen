@@ -247,6 +247,7 @@ impl MacStatusApp {
             }
             self.draft.mode.insert(m.key.to_string(), style);
         }
+        let port_changed = self.draft.port != self.prefs.port;
         self.prefs = self.draft.clone();
         if self.prefs.wallpaper_seconds < 5 {
             self.prefs.wallpaper_seconds = 5;
@@ -256,7 +257,18 @@ impl MacStatusApp {
         self.wallpaper_loaded = 0;
         self.last_wall = Instant::now();
         if self.display_on {
-            let _ = self.engine.start(&self.prefs);
+            // Engine hot-reloads gauges/texts from gui-config.json; only restart on port change
+            // (avoids single-instance mutex races that left the panel mid-wipe with blank labels).
+            if port_changed || !self.engine.is_running() {
+                if let Err(e) = self.engine.start(&self.prefs) {
+                    self.display_on = false;
+                    self.panel_status = Some(e);
+                } else {
+                    self.panel_status = None;
+                }
+            } else {
+                self.engine.write_config(&self.prefs);
+            }
         } else {
             self.engine.write_config(&self.prefs);
         }

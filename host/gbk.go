@@ -3,6 +3,7 @@ package main
 import "unicode/utf8"
 
 // Labels the panel must receive as GBK. Values (numbers, names, addresses) stay ASCII.
+// Unmapped CJK runes are dropped by toPanel — missing entries show as blank captions.
 var gbkLabel = map[string]string{
 	"主机":   "\xd6\xf7\xbb\xfa",
 	"已接":   "\xd2\xd1\xbd\xd3",
@@ -27,8 +28,12 @@ var gbkLabel = map[string]string{
 	"正常":   "\xd5\xfd\xb3\xa3",
 	"警告":   "\xbe\xaf\xb8\xe6",
 	"临界":   "\xc1\xd9\xbd\xe7",
+	"电池":   "\xb5\xe7\xb3\xd8",
+	"型号":   "\xd0\xcd\xba\xc5",
+	"充电":   "\xb3\xe4\xb5\xe7",
 	"HDMI": "HDMI",
 	"CPU":  "CPU",
+	"GPU":  "GPU",
 }
 
 func toPanel(s string) string {

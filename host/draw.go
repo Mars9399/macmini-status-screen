@@ -214,19 +214,27 @@ func (p *panel) showPicture(id int) {
 		return
 	}
 	p.picture = id
+	p.resetLayout(true)
+}
+
+// resetLayout drops glyph/ring caches after 副屏项目 remap (Mac SerialPanel layoutChanged).
+// Stale slot-based captions and PS16 leftovers otherwise leave blank or ghost labels.
+func (p *panel) resetLayout(reshuffleInks bool) {
 	p.glyphs = map[string]glyph{}
 	p.rings = map[string]int{}
 	p.ringPend = map[string]int{}
-	p.ringIcons = true // retry ICON sheets for the new wallpaper's ring pic (7–12)
+	p.ringIcons = true
 	p.scroll = 0
-	p.prepareInks()
+	if reshuffleInks {
+		p.prepareInks()
+	}
 	if p.useLayer {
-		if err := p.link.command(fmt.Sprintf("BPIC(1,0,0,%d);", id)); err != nil {
-			_ = p.link.command(fmt.Sprintf("PIC(0,0,%d);", id))
+		if err := p.link.command(fmt.Sprintf("BPIC(1,0,0,%d);", p.picture)); err != nil {
+			_ = p.link.command(fmt.Sprintf("PIC(0,0,%d);", p.picture))
 			p.useLayer = false
 		}
 	} else {
-		_ = p.link.command(fmt.Sprintf("PIC(0,0,%d);", id))
+		_ = p.link.command(fmt.Sprintf("PIC(0,0,%d);", p.picture))
 	}
 	p.paintChrome()
 }
@@ -315,8 +323,9 @@ func (p *panel) put(id, value string, x, y, maxW, color, size, bg int, glass boo
 		p.restore(prev.x, prev.y, cw, prev.h, prev.glass)
 	}
 	if shown != "" {
-		// Deeper glass / wallpaper: PS16 transparent glyphs (no chip, no outline dots).
-		if p.useLayer && ((glass && p.glassOK) || (!glass && bg == 9)) {
+		// Glass chrome: PS16 on layer 1. Ring-zone captions (bg 9) must use DS12 on the
+		// same plane as ICON — PS16 sits under ICON/BPIC and vanishes after metric remap.
+		if p.useLayer && glass && p.glassOK {
 			p.ptext(shown, x, y, color)
 		} else {
 			p.text(shown, x, y, color, size, bg)
@@ -598,7 +607,9 @@ func (p *panel) draw(s sample, gauges, texts []string) {
 		// Always DS12 hub % after ICON (or on top of emergency ring label refresh).
 		p.paintRingPercent(key, cx, cy, label, valueInk)
 		capY := cy + radius + 4
-		p.put("g"+itoa(i)+"c", titleOf(key), cx-width(titleOf(key), 12)/2, capY, 48, p.ink(key, true), 12, 9, false)
+		// Keyed by metric (Mac cap-{key}) so a remap redraws instead of caching a blank.
+		title := titleOf(key)
+		p.put("cap-"+key, title, cx-width(title, 12)/2, capY, 48, p.ink(key, true), 12, 9, false)
 	}
 
 	// Bottom dock texts sit on liquid-glass chrome (PS16 when glassOK).
