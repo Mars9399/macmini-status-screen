@@ -9,15 +9,43 @@ import (
 )
 
 type link struct {
-	port *port
-	buf  string
+	port   *port
+	buf    string
+	events []touchEvent
 }
 
-func (l *link) command(body string) error {
+func (l *link) ingest(chunk string) {
+	if chunk == "" {
+		return
+	}
+	l.buf += chunk
+	ev, rest := parseTouchReports(l.buf)
+	if len(ev) > 0 {
+		l.events = append(l.events, ev...)
+	}
+	l.buf = rest
+	if len(l.buf) > 512 {
+		l.buf = l.buf[len(l.buf)-256:]
+	}
+}
+
+func (l *link) poll() {
+	if l.port == nil {
+		return
+	}
+	chunk := make([]byte, 64)
+	n, err := l.port.readSome(chunk, 5*time.Millisecond)
+	if err != nil || n <= 0 {
+		return
+	}
+	l.ingest(string(chunk[:n]))
+}
+
+func (l *link) commandWait(body string, wait time.Duration) error {
 	if err := l.port.write([]byte(body + "\r\n")); err != nil {
 		return err
 	}
-	deadline := time.Now().Add(700 * time.Millisecond)
+	deadline := time.Now().Add(wait)
 	for time.Now().Before(deadline) {
 		chunk := make([]byte, 64)
 		n, err := l.port.readSome(chunk, 40*time.Millisecond)
@@ -25,10 +53,10 @@ func (l *link) command(body string) error {
 			return err
 		}
 		if n > 0 {
-			l.buf += string(chunk[:n])
+			l.ingest(string(chunk[:n]))
 		}
-		if strings.Contains(l.buf, "OK") {
-			l.buf = ""
+		if ok, rest := stripOKToken(l.buf); ok {
+			l.buf = rest
 			return nil
 		}
 		if strings.Contains(strings.ToLower(l.buf), "error") {
@@ -40,11 +68,19 @@ func (l *link) command(body string) error {
 	return fmt.Errorf("timeout %s", body)
 }
 
+func (l *link) command(body string) error {
+	return l.commandWait(body, 700*time.Millisecond)
+}
+
+func (l *link) commandOptional(body string) error {
+	return l.commandWait(body, 280*time.Millisecond)
+}
+
 type panel struct {
 	link      link
 	glyphs    map[string]glyph
 	rings     map[string]int
-	ringPend  map[string]int // pending ICON frame awaiting confirmation (anti-flicker)
+	ringPend  map[string]int    // pending ICON frame awaiting confirmation (anti-flicker)
 	inks      map[string][2]int // label, value color indices
 	picture   int
 	useLayer  bool // BPIC layer 1 ready for ABOX / PS16
@@ -52,6 +88,9 @@ type panel struct {
 	ringIcons bool // prefer flashed ring sheets (pic 7–12) via ICON
 	scroll    int
 	rng       *rand.Rand
+	touchOn   bool
+	touchXY   bool
+	gauges    []string
 }
 
 type glyph struct {
@@ -139,6 +178,7 @@ func (p *panel) setup() {
 		p.useLayer = true
 	}
 	p.paintChrome()
+	p.armTouch(p.gauges)
 }
 
 func (p *panel) prepareInks() {
@@ -237,6 +277,7 @@ func (p *panel) resetLayout(reshuffleInks bool) {
 		_ = p.link.command(fmt.Sprintf("PIC(0,0,%d);", p.picture))
 	}
 	p.paintChrome()
+	p.armTouch(p.gauges)
 }
 
 func (p *panel) text(s string, x, y, color, size, bg int) {
