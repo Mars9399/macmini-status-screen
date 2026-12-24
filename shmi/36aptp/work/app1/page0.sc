@@ -1,30 +1,6 @@
-// Mac mini status UI for sHMIctrl36APTP 400x240
+// Mac mini status UI for sHMIctrl36APTP 400x240. Image overlays, not primitives.
 class app=loadcom(appbase);
 class page=loadcom(page);
-class lhost=loadcom(label);
-class lhdmi=loadcom(label);
-class p1=loadcom(label);
-class p2=loadcom(label);
-class p3=loadcom(label);
-class p4=loadcom(label);
-class p5=loadcom(label);
-class c1=loadcom(label);
-class c2=loadcom(label);
-class c3=loadcom(label);
-class c4=loadcom(label);
-class c5=loadcom(label);
-class t1=loadcom(label);
-class t2=loadcom(label);
-class t3=loadcom(label);
-class t4=loadcom(label);
-class t5=loadcom(label);
-class t6=loadcom(label);
-class v1=loadcom(label);
-class v2=loadcom(label);
-class v3=loadcom(label);
-class v4=loadcom(label);
-class v5=loadcom(label);
-class v6=loadcom(label);
 class b1=loadcom(button);
 class b2=loadcom(button);
 class b3=loadcom(button);
@@ -39,74 +15,41 @@ int wall=6;
 int wauto=1;
 int lastwall=0;
 
-int dxv(int i)
-{
-	if(i==0) return 0;
-	if(i==1) return 10;
-	if(i==2) return 19;
-	if(i==3) return 26;
-	if(i==4) return 30;
-	if(i==5) return 30;
-	if(i==6) return 26;
-	if(i==7) return 19;
-	if(i==8) return 10;
-	if(i==9) return 0;
-	if(i==10) return -10;
-	if(i==11) return -19;
-	if(i==12) return -26;
-	if(i==13) return -30;
-	if(i==14) return -30;
-	if(i==15) return -26;
-	if(i==16) return -19;
-	if(i==17) return -10;
-	return 0;
-}
-
-int dyv(int i)
-{
-	if(i==0) return -30;
-	if(i==1) return -29;
-	if(i==2) return -24;
-	if(i==3) return -16;
-	if(i==4) return -6;
-	if(i==5) return 6;
-	if(i==6) return 16;
-	if(i==7) return 24;
-	if(i==8) return 29;
-	if(i==9) return 30;
-	if(i==10) return 29;
-	if(i==11) return 24;
-	if(i==12) return 16;
-	if(i==13) return 6;
-	if(i==14) return -6;
-	if(i==15) return -16;
-	if(i==16) return -24;
-	if(i==17) return -29;
-	return -30;
-}
-
 int pct_of(str key)
 {
 	str s;
 	int n;
 	s=bind_get(key);
 	if(s=="") return 0;
-	if(s=="无") return 0;
+	if(s=="?") return 0;
 	n=stoi(s,1);
 	if(n<0) n=0;
 	if(n>100) n=100;
 	return n;
 }
 
-str cap_of(str key)
+int cap_frame(str key)
 {
-	if(key=="cpu") return "CPU";
-	if(key=="gpu") return "GPU";
-	if(key=="memory") return "内存";
-	if(key=="disk") return "硬盘";
-	if(key=="swap") return "交换";
-	if(key=="net") return "网络";
-	if(key=="battery") return "电池";
+	if(key=="cpu") return 0;
+	if(key=="gpu") return 1;
+	if(key=="memory") return 2;
+	if(key=="disk") return 3;
+	if(key=="net") return 4;
+	if(key=="swap") return 5;
+	if(key=="battery") return 6;
+	return 0;
+}
+
+str slot_key(int slot)
+{
+	str key;
+	key="cpu";
+	if(slot==1) key=bind_get("g1");
+	if(slot==2) key=bind_get("g2");
+	if(slot==3) key=bind_get("g3");
+	if(slot==4) key=bind_get("g4");
+	if(slot==5) key=bind_get("g5");
+	if(key=="") key="cpu";
 	return key;
 }
 
@@ -145,42 +88,134 @@ str next_metric(str cur, str a, str b, str c, str d)
 	return cur;
 }
 
-void draw_ring(int cx, int cy, int pct, int col)
+int ring_frame(int pct)
+{
+	int f;
+	f=(pct*20+50)/100;
+	if(f<0) f=0;
+	if(f>20) f=20;
+	return f;
+}
+
+void draw_ascii(int x, int y, str s, int maxn)
 {
 	int i;
 	int n;
-	int x;
-	int y;
-	circle(cx,cy,32,8);
-	circle(cx,cy,31,8);
-	circle(cx,cy,24,9);
-	n=pct*18/100;
+	int code;
+	int fr;
+	n=strlen(s);
+	if(n>maxn) n=maxn;
 	for(i=0;i<n;i++)
 	{
-		x=cx+dxv(i);
-		y=cy+dyv(i);
-		circlefill(x,y,2,col);
+		code=asc(s,i);
+		if(code<32) code=63;
+		if(code>126) code=63;
+		fr=code-32;
+		icon(x,y,10,95,1,fr);
+		x=x+8;
 	}
 }
 
-void apply_slot(int slot)
+void draw_value(int x, int y, str s)
+{
+	if(s=="正常")
+	{
+		icon(x,y,17,3,1,0);
+		return;
+	}
+	if(s=="警告")
+	{
+		icon(x,y,17,3,1,1);
+		return;
+	}
+	if(s=="临界")
+	{
+		icon(x,y,17,3,1,2);
+		return;
+	}
+	draw_ascii(x,y,s,16);
+}
+
+void draw_pct(int cx, int y, str s)
+{
+	int n;
+	int i;
+	int code;
+	int fr;
+	int x;
+	int w;
+	if(s=="") s="0%";
+	if(s=="?")
+	{
+		icon(cx-5,y,9,12,1,11);
+		return;
+	}
+	n=strlen(s);
+	if(n>4) n=4;
+	w=n*10;
+	x=cx-w/2;
+	for(i=0;i<n;i++)
+	{
+		code=asc(s,i);
+		fr=10;
+		if(code>=48)
+		{
+			if(code<=57) fr=code-48;
+		}
+		icon(x,y,9,12,1,fr);
+		x=x+10;
+	}
+}
+
+void draw_slot(int slot, int cx)
 {
 	str key;
 	str pct;
-	key="cpu";
-	if(slot==1) key=bind_get("g1");
-	if(slot==2) key=bind_get("g2");
-	if(slot==3) key=bind_get("g3");
-	if(slot==4) key=bind_get("g4");
-	if(slot==5) key=bind_get("g5");
-	if(key=="") key="cpu";
+	key=slot_key(slot);
 	pct=bind_get(key);
 	if(pct=="") pct="0%";
-	if(slot==1){ c1.text=cap_of(key); p1.text=pct; }
-	if(slot==2){ c2.text=cap_of(key); p2.text=pct; }
-	if(slot==3){ c3.text=cap_of(key); p3.text=pct; }
-	if(slot==4){ c4.text=cap_of(key); p4.text=pct; }
-	if(slot==5){ c5.text=cap_of(key); p5.text=pct; }
+	icon(cx-34,42,7,21,1,ring_frame(pct_of(key)));
+	draw_pct(cx,68,pct);
+	icon(cx-28,114,8,7,1,cap_frame(key));
+}
+
+void draw_ui()
+{
+	str s;
+	tranmode(1);
+	pic(0,0,14);
+	icon(4,3,15,2,1,0);
+	icon(374,3,15,2,1,1);
+	s=bind_get("host");
+	if(s=="") s="Mac mini";
+	draw_ascii(28,6,s,16);
+	pic(332,5,12);
+	draw_slot(1,52);
+	draw_slot(2,126);
+	draw_slot(3,200);
+	draw_slot(4,274);
+	draw_slot(5,348);
+	pic(0,162,13);
+	icon(12,168,11,6,1,0);
+	icon(208,168,11,6,1,1);
+	icon(12,190,11,6,1,2);
+	icon(208,190,11,6,1,3);
+	icon(12,212,11,6,1,4);
+	icon(208,212,11,6,1,5);
+	s=bind_get("uptime"); if(s=="") s="--"; draw_value(62,168,s);
+	s=bind_get("pressure"); if(s=="") s="--"; draw_value(258,168,s);
+	s=bind_get("diskIO"); if(s=="") s="--"; draw_value(62,190,s);
+	s=bind_get("load"); if(s=="") s="--"; draw_value(258,190,s);
+	s=bind_get("ip"); if(s=="") s="--"; draw_value(62,212,s);
+	s=bind_get("top"); if(s=="") s="--"; draw_value(258,212,s);
+	if(wauto==1)
+	{
+		icon(172,6,16,2,1,1);
+	}
+	else
+	{
+		icon(172,6,16,2,1,0);
+	}
 }
 
 void cycle_slot(int slot)
@@ -202,7 +237,6 @@ void cycle_slot(int slot)
 	if(slot==3){ cur=g3; neu=next_metric(cur,g1,g2,g4,g5); bind_set("g3",neu); }
 	if(slot==4){ cur=g4; neu=next_metric(cur,g1,g2,g3,g5); bind_set("g4",neu); }
 	if(slot==5){ cur=g5; neu=next_metric(cur,g1,g2,g3,g4); bind_set("g5",neu); }
-	apply_slot(slot);
 	page.draw();
 	page.show();
 }
@@ -213,8 +247,37 @@ void set_wall(int n)
 	if(n>6) n=1;
 	wall=n;
 	page.pn=n;
+	lastwall=0;
 	page.draw();
 	page.show();
+}
+
+void b1.show(){ return; }
+void b2.show(){ return; }
+void b3.show(){ return; }
+void b4.show(){ return; }
+void b5.show(){ return; }
+void bwL.show(){ return; }
+void bwR.show(){ return; }
+void ba.show(){ return; }
+void bn.show(){ return; }
+
+void b1.onmouse(int t,int rn){ if(t==2) cycle_slot(1); }
+void b2.onmouse(int t,int rn){ if(t==2) cycle_slot(2); }
+void b3.onmouse(int t,int rn){ if(t==2) cycle_slot(3); }
+void b4.onmouse(int t,int rn){ if(t==2) cycle_slot(4); }
+void b5.onmouse(int t,int rn){ if(t==2) cycle_slot(5); }
+void bwL.onmouse(int t,int rn){ if(t==2) set_wall(wall-1); }
+void bwR.onmouse(int t,int rn){ if(t==2) set_wall(wall+1); }
+void bn.onmouse(int t,int rn){ if(t==2) set_wall(wall+1); }
+void ba.onmouse(int t,int rn)
+{
+	if(t==2)
+	{
+		if(wauto==0){ wauto=1; }
+		else { wauto=0; }
+		page.show();
+	}
 }
 
 void b1.onclick(){ cycle_slot(1); }
@@ -234,8 +297,6 @@ void ba.onclick()
 void page.show()
 {
 	int n;
-	str s;
-	tranmode(1);
 	n=stoi(bind_get("wall"),1);
 	if(n>=1)
 	{
@@ -250,30 +311,7 @@ void page.show()
 			}
 		}
 	}
-	s=bind_get("host");
-	if(s!="") lhost.text=s;
-	apply_slot(1);
-	apply_slot(2);
-	apply_slot(3);
-	apply_slot(4);
-	apply_slot(5);
-	draw_ring(52,88,pct_of(bind_get("g1")),3);
-	draw_ring(126,88,pct_of(bind_get("g2")),4);
-	draw_ring(200,88,pct_of(bind_get("g3")),5);
-	draw_ring(274,88,pct_of(bind_get("g4")),6);
-	draw_ring(348,88,pct_of(bind_get("g5")),7);
-	s=bind_get("uptime"); if(s!="") v1.text=s;
-	s=bind_get("pressure"); if(s!="") v2.text=s;
-	s=bind_get("diskIO"); if(s!="") v3.text=s;
-	s=bind_get("load"); if(s!="") v4.text=s;
-	s=bind_get("ip"); if(s!="") v5.text=s;
-	s=bind_get("top"); if(s!="") v6.text=s;
-	lhost.show();
-	lhdmi.show();
-	p1.show(); p2.show(); p3.show(); p4.show(); p5.show();
-	c1.show(); c2.show(); c3.show(); c4.show(); c5.show();
-	t1.show(); t2.show(); t3.show(); t4.show(); t5.show(); t6.show();
-	v1.show(); v2.show(); v3.show(); v4.show(); v5.show(); v6.show();
+	draw_ui();
 }
 
 void app.show()
@@ -286,15 +324,6 @@ void app.ontimer()
 	page.show();
 }
 
-scc(1,65535);
-scc(2,50712);
-scc(3,1403);
-scc(4,64804);
-scc(5,1485);
-scc(6,24063);
-scc(7,59752);
-scc(8,12584);
-scc(9,8482);
 if(bind_get("g1")=="") bind_set("g1","cpu");
 if(bind_get("g2")=="") bind_set("g2","gpu");
 if(bind_get("g3")=="") bind_set("g3","memory");
@@ -303,4 +332,6 @@ if(bind_get("g5")=="") bind_set("g5","battery");
 if(bind_get("wall")=="") bind_set("wall","6");
 page.mode=1;
 page.pn=6;
+bpic(6);
+lastwall=6;
 start();
