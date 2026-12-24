@@ -21,7 +21,7 @@ int pct_of(str key)
 	int n;
 	s=bind_get(key);
 	if(s=="") return 0;
-	if(s=="?") return 0;
+	if(s=="无") return 0;
 	n=stoi(s,1);
 	if(n<0) n=0;
 	if(n>100) n=100;
@@ -112,11 +112,11 @@ void draw_ascii(int x, int y, str s, int maxn)
 		if(code>126) code=63;
 		fr=code-32;
 		icon(x,y,10,95,1,fr);
-		x=x+8;
+		x=x+10;
 	}
 }
 
-void draw_value(int x, int y, str s)
+void draw_value(int x, int y, str s, int maxn)
 {
 	if(s=="正常")
 	{
@@ -133,7 +133,7 @@ void draw_value(int x, int y, str s)
 		icon(x,y,17,3,1,2);
 		return;
 	}
-	draw_ascii(x,y,s,16);
+	draw_ascii(x,y,s,maxn);
 }
 
 void draw_pct(int cx, int y, str s)
@@ -145,14 +145,14 @@ void draw_pct(int cx, int y, str s)
 	int x;
 	int w;
 	if(s=="") s="0%";
-	if(s=="?")
+	if(s=="无")
 	{
-		icon(cx-5,y,9,12,1,11);
+		icon(cx-6,y,9,12,1,11);
 		return;
 	}
 	n=strlen(s);
 	if(n>4) n=4;
-	w=n*10;
+	w=n*12;
 	x=cx-w/2;
 	for(i=0;i<n;i++)
 	{
@@ -163,7 +163,7 @@ void draw_pct(int cx, int y, str s)
 			if(code<=57) fr=code-48;
 		}
 		icon(x,y,9,12,1,fr);
-		x=x+10;
+		x=x+12;
 	}
 }
 
@@ -174,9 +174,9 @@ void draw_slot(int slot, int cx)
 	key=slot_key(slot);
 	pct=bind_get(key);
 	if(pct=="") pct="0%";
-	icon(cx-34,42,7,21,1,ring_frame(pct_of(key)));
-	draw_pct(cx,68,pct);
-	icon(cx-28,114,8,7,1,cap_frame(key));
+	icon(cx-34,40,7,21,1,ring_frame(pct_of(key)));
+	draw_pct(cx,65,pct);
+	icon(cx-30,112,8,7,1,cap_frame(key));
 }
 
 void draw_ui()
@@ -188,33 +188,33 @@ void draw_ui()
 	icon(374,3,15,2,1,1);
 	s=bind_get("host");
 	if(s=="") s="Mac mini";
-	draw_ascii(28,6,s,16);
-	pic(332,5,12);
+	draw_ascii(28,5,s,14);
+	pic(318,5,12);
 	draw_slot(1,52);
 	draw_slot(2,126);
 	draw_slot(3,200);
 	draw_slot(4,274);
 	draw_slot(5,348);
 	pic(0,162,13);
-	icon(12,168,11,6,1,0);
-	icon(208,168,11,6,1,1);
-	icon(12,190,11,6,1,2);
-	icon(208,190,11,6,1,3);
-	icon(12,212,11,6,1,4);
-	icon(208,212,11,6,1,5);
-	s=bind_get("uptime"); if(s=="") s="--"; draw_value(62,168,s);
-	s=bind_get("pressure"); if(s=="") s="--"; draw_value(258,168,s);
-	s=bind_get("diskIO"); if(s=="") s="--"; draw_value(62,190,s);
-	s=bind_get("load"); if(s=="") s="--"; draw_value(258,190,s);
-	s=bind_get("ip"); if(s=="") s="--"; draw_value(62,212,s);
-	s=bind_get("top"); if(s=="") s="--"; draw_value(258,212,s);
+	icon(8,167,11,6,1,0);
+	icon(216,167,11,6,1,1);
+	icon(8,191,11,6,1,2);
+	icon(216,191,11,6,1,3);
+	icon(8,215,11,6,1,4);
+	icon(216,215,11,6,1,5);
+	s=bind_get("uptime"); if(s=="") s="--"; draw_value(62,167,s,15);
+	s=bind_get("pressure"); if(s=="") s="--"; draw_value(270,167,s,12);
+	s=bind_get("diskIO"); if(s=="") s="--"; draw_value(62,191,s,15);
+	s=bind_get("load"); if(s=="") s="--"; draw_value(270,191,s,12);
+	s=bind_get("ip"); if(s=="") s="--"; draw_value(62,215,s,15);
+	s=bind_get("top"); if(s=="") s="--"; draw_value(270,215,s,12);
 	if(wauto==1)
 	{
-		icon(172,6,16,2,1,1);
+		icon(172,5,16,2,1,1);
 	}
 	else
 	{
-		icon(172,6,16,2,1,0);
+		icon(172,5,16,2,1,0);
 	}
 }
 

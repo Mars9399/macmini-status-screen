@@ -18,18 +18,19 @@ import (
 
 var (
 	kernel32                 = syscall.NewLazyDLL("kernel32.dll")
-	procGetSystemTimes         = kernel32.NewProc("GetSystemTimes")
-	procGlobalMemoryStatusEx   = kernel32.NewProc("GlobalMemoryStatusEx")
-	procGetDiskFreeSpaceExW    = kernel32.NewProc("GetDiskFreeSpaceExW")
-	procGetTickCount64         = kernel32.NewProc("GetTickCount64")
-	procGetSystemPowerStatus   = kernel32.NewProc("GetSystemPowerStatus")
+	procGetSystemTimes       = kernel32.NewProc("GetSystemTimes")
+	procGlobalMemoryStatusEx = kernel32.NewProc("GlobalMemoryStatusEx")
+	procGetDiskFreeSpaceExW  = kernel32.NewProc("GetDiskFreeSpaceExW")
+	procGetTickCount64       = kernel32.NewProc("GetTickCount64")
+	procGetSystemPowerStatus = kernel32.NewProc("GetSystemPowerStatus")
 
-	pdhDLL                       = syscall.NewLazyDLL("pdh.dll")
-	procPdhOpenQueryW            = pdhDLL.NewProc("PdhOpenQueryW")
-	procPdhAddEnglishCounterW    = pdhDLL.NewProc("PdhAddEnglishCounterW")
-	procPdhCollectQueryData      = pdhDLL.NewProc("PdhCollectQueryData")
+	pdhDLL                           = syscall.NewLazyDLL("pdh.dll")
+	procPdhOpenQueryW                = pdhDLL.NewProc("PdhOpenQueryW")
+	procPdhAddEnglishCounterW        = pdhDLL.NewProc("PdhAddEnglishCounterW")
+	procPdhCollectQueryData          = pdhDLL.NewProc("PdhCollectQueryData")
 	procPdhGetFormattedCounterArrayW = pdhDLL.NewProc("PdhGetFormattedCounterArrayW")
-	procPdhCloseQuery            = pdhDLL.NewProc("PdhCloseQuery")
+	procPdhGetFormattedCounterValue  = pdhDLL.NewProc("PdhGetFormattedCounterValue")
+	procPdhCloseQuery                = pdhDLL.NewProc("PdhCloseQuery")
 )
 
 const (
@@ -52,7 +53,35 @@ type gpuPDH struct {
 	primed  bool
 }
 
+type pdhFmtCounterValue struct {
+	cStatus     uint32
+	_pad        uint32
+	doubleValue float64
+}
+
+type diskPDH struct {
+	query  uintptr
+	read   uintptr
+	write  uintptr
+	primed bool
+}
+
+type procPDH struct {
+	query   uintptr
+	counter uintptr
+	primed  bool
+}
+
+type loadPDH struct {
+	query   uintptr
+	counter uintptr
+	primed  bool
+}
+
 var gpuPDHState gpuPDH
+var diskPDHState diskPDH
+var procPDHState procPDH
+var loadPDHState loadPDH
 
 var prevIdle, prevKernel, prevUser uint64
 var cpuPrimed bool
@@ -62,11 +91,11 @@ var smoothCPU, smoothMem, smoothDisk, smoothNet, smoothSwap float64
 var smoothInit bool
 
 var (
-	gpuMu       sync.Mutex
-	gpuCached   float64
-	gpuAt       time.Time
-	gpuOnce     sync.Once
-	gpuHasNvidia bool
+	gpuMu            sync.Mutex
+	gpuCached        float64
+	gpuAt            time.Time
+	gpuOnce          sync.Once
+	gpuHasNvidia     bool
 	gpuNvidiaChecked bool
 )
 
@@ -87,10 +116,10 @@ func collect() sample {
 		dt = 0
 	}
 	s.netText, rawNet = netSample(dt)
-	s.ioText = "0/0"
+	s.ioText = diskIOText(dt)
 	s.cores = coresText()
 	s.pressure = pressureText(rawMem)
-	s.topText = ""
+	s.topText = topProcessText()
 	s.battery, s.batText = systemBattery()
 	s.hardware = strings.TrimSpace(strings.Join([]string{
 		s.model,
@@ -101,7 +130,7 @@ func collect() sample {
 	// Light EMA only — heavy smoothing was masking Task Manager deltas and
 	// kept the first lifetime-CPU seed (~12%) visible for many ticks.
 	s.cpu, s.memory, s.disk, s.netPct, s.swap = smoothPercents(rawCPU, rawMem, rawDisk, rawNet, 0)
-	s.loadText = formatPct(s.cpu)
+	s.loadText = loadText()
 	prevAt = now
 	return s
 }
@@ -380,7 +409,7 @@ func wrapped(now, prev uint64) uint64 {
 		return now - prev
 	}
 	// GetIfTable counters are 32-bit; wrap at 2^32.
-	return now + (1<<32) - prev
+	return now + (1 << 32) - prev
 }
 
 type mibIfRow struct {
@@ -644,4 +673,237 @@ func pdhGPU3D() float64 {
 		max = 100
 	}
 	return max
+}
+
+func pdhAdd(query uintptr, path string) uintptr {
+	p, err := syscall.UTF16PtrFromString(path)
+	if err != nil {
+		return 0
+	}
+	var counter uintptr
+	r, _, _ := procPdhAddEnglishCounterW.Call(query, uintptr(unsafe.Pointer(p)), 0, uintptr(unsafe.Pointer(&counter)))
+	if r != 0 {
+		return 0
+	}
+	return counter
+}
+
+func pdhDouble(counter uintptr) (float64, bool) {
+	var value pdhFmtCounterValue
+	r, _, _ := procPdhGetFormattedCounterValue.Call(
+		counter,
+		pdhFmtDouble,
+		0,
+		uintptr(unsafe.Pointer(&value)),
+	)
+	if r != 0 || value.cStatus != 0 {
+		return 0, false
+	}
+	v := value.doubleValue
+	if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
+		return 0, false
+	}
+	return v, true
+}
+
+func ensureDiskPDH() bool {
+	if diskPDHState.query != 0 {
+		return true
+	}
+	var query uintptr
+	r, _, _ := procPdhOpenQueryW.Call(0, 0, uintptr(unsafe.Pointer(&query)))
+	if r != 0 || query == 0 {
+		return false
+	}
+	read := pdhAdd(query, `\PhysicalDisk(_Total)\Disk Read Bytes/sec`)
+	write := pdhAdd(query, `\PhysicalDisk(_Total)\Disk Write Bytes/sec`)
+	if read == 0 || write == 0 {
+		procPdhCloseQuery.Call(query)
+		return false
+	}
+	diskPDHState.query = query
+	diskPDHState.read = read
+	diskPDHState.write = write
+	return true
+}
+
+func diskIOText(dt float64) string {
+	_ = dt
+	if !ensureDiskPDH() {
+		return "0.0/0.0"
+	}
+	r, _, _ := procPdhCollectQueryData.Call(diskPDHState.query)
+	if !diskPDHState.primed {
+		diskPDHState.primed = true
+		time.Sleep(200 * time.Millisecond)
+		r, _, _ = procPdhCollectQueryData.Call(diskPDHState.query)
+	}
+	if r != 0 && r != pdhInvalidData {
+		return "0.0/0.0"
+	}
+	rin, okR := pdhDouble(diskPDHState.read)
+	rout, okW := pdhDouble(diskPDHState.write)
+	if !okR {
+		rin = 0
+	}
+	if !okW {
+		rout = 0
+	}
+	return fmt.Sprintf("%.1f/%.1f", rin/1e6, rout/1e6)
+}
+
+func ensureProcPDH() bool {
+	if procPDHState.query != 0 {
+		return true
+	}
+	var query uintptr
+	r, _, _ := procPdhOpenQueryW.Call(0, 0, uintptr(unsafe.Pointer(&query)))
+	if r != 0 || query == 0 {
+		return false
+	}
+	counter := pdhAdd(query, `\Process(*)\% Processor Time`)
+	if counter == 0 {
+		procPdhCloseQuery.Call(query)
+		return false
+	}
+	procPDHState.query = query
+	procPDHState.counter = counter
+	return true
+}
+
+func utf16Ptr(p *uint16) string {
+	if p == nil {
+		return ""
+	}
+	var u []uint16
+	for i := 0; i < 260; i++ {
+		c := *(*uint16)(unsafe.Pointer(uintptr(unsafe.Pointer(p)) + uintptr(i)*2))
+		if c == 0 {
+			break
+		}
+		u = append(u, c)
+	}
+	return syscall.UTF16ToString(u)
+}
+
+func asciiProcName(name string) string {
+	if i := strings.LastIndex(name, "#"); i > 0 {
+		name = name[:i]
+	}
+	var b strings.Builder
+	for _, r := range name {
+		if r >= 32 && r < 127 && r != '"' {
+			b.WriteRune(r)
+		}
+	}
+	out := strings.TrimSpace(b.String())
+	if len(out) > 12 {
+		out = out[:12]
+	}
+	return out
+}
+
+func topProcessText() string {
+	if !ensureProcPDH() {
+		return ""
+	}
+	r, _, _ := procPdhCollectQueryData.Call(procPDHState.query)
+	if !procPDHState.primed {
+		procPDHState.primed = true
+		time.Sleep(200 * time.Millisecond)
+		r, _, _ = procPdhCollectQueryData.Call(procPDHState.query)
+	}
+	if r != 0 && r != pdhInvalidData {
+		return ""
+	}
+	var bufSize, itemCount uint32
+	r, _, _ = procPdhGetFormattedCounterArrayW.Call(
+		procPDHState.counter,
+		pdhFmtDouble,
+		uintptr(unsafe.Pointer(&bufSize)),
+		uintptr(unsafe.Pointer(&itemCount)),
+		0,
+	)
+	if (r != pdhMoreData && r != 0) || bufSize == 0 || itemCount == 0 {
+		return ""
+	}
+	buf := make([]byte, bufSize)
+	r, _, _ = procPdhGetFormattedCounterArrayW.Call(
+		procPDHState.counter,
+		pdhFmtDouble,
+		uintptr(unsafe.Pointer(&bufSize)),
+		uintptr(unsafe.Pointer(&itemCount)),
+		uintptr(unsafe.Pointer(&buf[0])),
+	)
+	if r != 0 || itemCount == 0 {
+		return ""
+	}
+	itemSize := unsafe.Sizeof(pdhFmtCounterValueItem{})
+	n := itemCount
+	if maxN := uint32(len(buf)) / uint32(itemSize); n > maxN {
+		n = maxN
+	}
+	if n > 4096 {
+		n = 4096
+	}
+	bestName := ""
+	best := -1.0
+	for i := uint32(0); i < n; i++ {
+		item := (*pdhFmtCounterValueItem)(unsafe.Pointer(&buf[uintptr(i)*itemSize]))
+		if item.cStatus != 0 || item.szName == nil {
+			continue
+		}
+		name := asciiProcName(utf16Ptr(item.szName))
+		if name == "" || name == "Idle" || name == "_Total" {
+			continue
+		}
+		v := item.doubleValue
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			continue
+		}
+		if v > best {
+			best = v
+			bestName = name
+		}
+	}
+	return bestName
+}
+
+func ensureLoadPDH() bool {
+	if loadPDHState.query != 0 {
+		return true
+	}
+	var query uintptr
+	r, _, _ := procPdhOpenQueryW.Call(0, 0, uintptr(unsafe.Pointer(&query)))
+	if r != 0 || query == 0 {
+		return false
+	}
+	counter := pdhAdd(query, `\System\Processor Queue Length`)
+	if counter == 0 {
+		procPdhCloseQuery.Call(query)
+		return false
+	}
+	loadPDHState.query = query
+	loadPDHState.counter = counter
+	return true
+}
+
+func loadText() string {
+	if !ensureLoadPDH() {
+		return formatPct(smoothCPU)
+	}
+	r, _, _ := procPdhCollectQueryData.Call(loadPDHState.query)
+	if !loadPDHState.primed {
+		loadPDHState.primed = true
+		time.Sleep(50 * time.Millisecond)
+		r, _, _ = procPdhCollectQueryData.Call(loadPDHState.query)
+	}
+	if r != 0 && r != pdhInvalidData {
+		return formatPct(smoothCPU)
+	}
+	v, ok := pdhDouble(loadPDHState.counter)
+	if !ok {
+		return "0.0"
+	}
+	return fmt.Sprintf("%.2f", v)
 }

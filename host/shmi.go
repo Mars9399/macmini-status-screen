@@ -52,7 +52,7 @@ func (p *panel) pushSHMI(s sample) {
 		p.shmiSet("battery", formatPct(s.battery))
 	}
 	p.shmiSet("uptime", s.uptime)
-	p.shmiSet("pressure", s.pressure)
+	p.shmiSet("pressure", toPanel(s.pressure))
 	p.shmiSet("diskIO", s.ioText)
 	p.shmiSet("load", s.loadText)
 	p.shmiSet("ip", s.ip)

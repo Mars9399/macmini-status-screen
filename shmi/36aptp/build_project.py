@@ -18,12 +18,12 @@ TOOL_OUT = Path(r"D:\Work\shmictrl-macstatus\out")
 
 RING_N = 21
 RING = 68
-CAP_W, CAP_H = 56, 18
-DIG_W, DIG_H = 10, 16
+CAP_W, CAP_H = 60, 20
+DIG_W, DIG_H = 12, 18
 PLATE = (8, 14, 22)
 HUB = (12, 22, 34)
-ASC_W, ASC_H = 8, 16
-TITLE_W, TITLE_H = 48, 16
+ASC_W, ASC_H = 10, 18
+TITLE_W, TITLE_H = 52, 18
 ARROW = 22
 AUTO_W, AUTO_H = 56, 18
 
@@ -97,36 +97,49 @@ def key_background(im: Image.Image) -> Image.Image:
 
 
 def render_ring(frame: int) -> Image.Image:
-    scale = 4
+    scale = 6
     size = RING * scale
     im = Image.new("RGB", (size, size), (0, 0, 0))
     draw = ImageDraw.Draw(im)
-    pad = 3 * scale
+    pad = 4 * scale
     box = [pad, pad, size - pad - 1, size - pad - 1]
-    draw.ellipse(box, outline=(36, 58, 78), width=7 * scale)
+    draw.ellipse(box, outline=(42, 68, 90), width=6 * scale)
     pct = frame / (RING_N - 1)
     if pct > 0:
         # Pillow arc: 0 deg is 3 o'clock, increasing clockwise. Start at 12 o'clock.
-        draw.arc(box, start=-90, end=-90 + pct * 360, fill=(64, 214, 232), width=7 * scale)
-    hub = 24 * scale
+        draw.arc(box, start=-90, end=-90 + pct * 360.0, fill=(72, 220, 236), width=6 * scale)
+    hub = 25 * scale
     draw.ellipse(
-        [size // 2 - hub, size // 2 - hub, size // 2 + hub, size // 2 + hub],
+        [size // 2 - hub, size // 2 - hub, size // 2 + hub + 1, size // 2 + hub + 1],
         fill=HUB,
     )
     im = im.resize((RING, RING), Image.Resampling.LANCZOS)
     px = im.load()
-    cx = cy = (RING - 1) / 2
-    outer = RING / 2 - 0.4
-    inner = 23.0
+    cx = cy = (RING - 1) / 2.0
+    outer = RING / 2.0 - 0.6
+    inner = 24.2
     for y in range(RING):
         for x in range(RING):
             dx = x - cx
             dy = y - cy
             r = (dx * dx + dy * dy) ** 0.5
-            if r > outer:
-                px[x, y] = (0, 0, 0)
-            elif r < inner:
+            pr, pg, pb = px[x, y]
+            if r < inner:
                 px[x, y] = HUB
+                continue
+            if r > outer + 0.9:
+                px[x, y] = (0, 0, 0)
+                continue
+            # Soft outer falloff keeps the keyed ring from stair-stepping.
+            if r > outer:
+                fade = max(0.0, 1.0 - (r - outer) / 0.9)
+                pr = int(pr * fade)
+                pg = int(pg * fade)
+                pb = int(pb * fade)
+            if pr + pg + pb < 22:
+                px[x, y] = (0, 0, 0)
+            else:
+                px[x, y] = (pr, pg, pb)
     return key_background(im)
 
 
@@ -160,33 +173,37 @@ def render_assets(pic_dir: Path) -> dict:
     rings = strip([render_ring(i) for i in range(RING_N)])
     rings.save(pic_dir / "7.bmp")
 
-    cap_font = font(13, bold=True)
+    cap_font = font(15, bold=True)
     caps = []
     for text, color in zip(CAPS, CAP_COLORS):
         caps.append(glyph_cell(text, CAP_W, CAP_H, cap_font, color))
     strip(caps).save(pic_dir / "8.bmp")
 
-    dig_font = font(13, bold=True)
+    dig_font = ImageFont.truetype(r"C:\Windows\Fonts\consolab.ttf", 15)
     digits = [glyph_cell(ch, DIG_W, DIG_H, dig_font, (245, 248, 252), HUB) for ch in "0123456789%"]
-    digits.append(glyph_cell("无", DIG_W, DIG_H, font(11, bold=True), (245, 248, 252), HUB))
+    digits.append(glyph_cell("无", DIG_W, DIG_H, font(10, bold=True), (245, 248, 252), HUB))
     strip(digits).save(pic_dir / "9.bmp")
 
-    asc_font = font(13, bold=True)
+    asc_font = ImageFont.truetype(r"C:\Windows\Fonts\consolab.ttf", 14)
     glyphs = []
     for code in range(32, 127):
         ch = chr(code)
         im = Image.new("RGB", (ASC_W, ASC_H), PLATE)
         if ch != " ":
             draw = ImageDraw.Draw(im)
-            draw.text((1, 0), ch, font=asc_font, fill=(236, 242, 248))
+            box = draw.textbbox((0, 0), ch, font=asc_font)
+            tw, th = box[2] - box[0], box[3] - box[1]
+            tx = max(0, (ASC_W - tw) // 2 - box[0])
+            ty = max(0, (ASC_H - th) // 2 - box[1])
+            draw.text((tx, ty), ch, font=asc_font, fill=(236, 242, 248))
         glyphs.append(im)
     strip(glyphs).save(pic_dir / "10.bmp")
 
-    title_font = font(13, bold=True)
+    title_font = font(14, bold=True)
     titles = [glyph_cell(text, TITLE_W, TITLE_H, title_font, (168, 214, 230), PLATE) for text in TITLES]
     strip(titles).save(pic_dir / "11.bmp")
 
-    hdmi = glyph_cell("HDMI", 56, 18, font(13, bold=True), (180, 230, 255), PLATE)
+    hdmi = glyph_cell("HDMI", 52, 18, font(14, bold=True), (180, 230, 255), PLATE)
     hdmi.save(pic_dir / "12.bmp")
 
     dock = plate(400, 78, PLATE, (48, 92, 120))
@@ -196,21 +213,16 @@ def render_assets(pic_dir: Path) -> dict:
     top.save(pic_dir / "14.bmp")
 
     arrows = []
+    scale = 4
     for direction in (-1, 1):
-        im = Image.new("RGB", (ARROW, ARROW), (0, 0, 0))
-        draw = ImageDraw.Draw(im)
+        big = Image.new("RGB", (ARROW * scale, ARROW * scale), PLATE)
+        draw = ImageDraw.Draw(big)
         if direction < 0:
-            pts = [(14, 4), (6, 11), (14, 18)]
+            pts = [(14 * scale, 4 * scale), (6 * scale, 11 * scale), (14 * scale, 18 * scale)]
         else:
-            pts = [(8, 4), (16, 11), (8, 18)]
-        im = Image.new("RGB", (ARROW, ARROW), PLATE)
-        draw = ImageDraw.Draw(im)
-        if direction < 0:
-            pts = [(14, 4), (6, 11), (14, 18)]
-        else:
-            pts = [(8, 4), (16, 11), (8, 18)]
-        draw.line(pts, fill=(220, 236, 246), width=2)
-        arrows.append(im)
+            pts = [(8 * scale, 4 * scale), (16 * scale, 11 * scale), (8 * scale, 18 * scale)]
+        draw.line(pts, fill=(220, 236, 246), width=2 * scale, joint="curve")
+        arrows.append(big.resize((ARROW, ARROW), Image.Resampling.LANCZOS))
     strip(arrows).save(pic_dir / "15.bmp")
 
     auto_font = font(12, bold=True)
@@ -220,11 +232,11 @@ def render_assets(pic_dir: Path) -> dict:
     ]
     strip(autos).save(pic_dir / "16.bmp")
 
-    press_font = font(13, bold=True)
+    press_font = font(14, bold=True)
     presses = [
-        glyph_cell("正常", 40, 16, press_font, (120, 230, 170), PLATE),
-        glyph_cell("警告", 40, 16, press_font, (255, 206, 84), PLATE),
-        glyph_cell("临界", 40, 16, press_font, (255, 120, 96), PLATE),
+        glyph_cell("正常", 44, 18, press_font, (120, 230, 170), PLATE),
+        glyph_cell("警告", 44, 18, press_font, (255, 206, 84), PLATE),
+        glyph_cell("临界", 44, 18, press_font, (255, 120, 96), PLATE),
     ]
     strip(presses).save(pic_dir / "17.bmp")
 
