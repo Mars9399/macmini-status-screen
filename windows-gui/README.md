@@ -2,7 +2,7 @@
 
 Rust / egui Windows GUI for `macmini-status-screen`.
 
-- Main window mirrors the 400×240 panel (wallpaper, rings, dock texts).
+- Main window mirrors the 400×240 GPU36ATP panel (wallpaper, rings, dock texts). Click the preview to switch wallpaper / ring metrics the same way panel touch does.
 - **设定** covers Mac-aligned options: serial port, wallpaper, prevent-sleep / 无HDMI, display on/off, and all metric modes.
 - Spawns the existing Go engine `usart-status.exe` with `gui-config.json` (no Python runtime).
 - **System tray:** minimize or close hides the window (no taskbar button) and keeps an icon in the notification area. Left-click / double-click the icon or choose **显示** to restore (Win32 `ShowWindow` + `WINDOWPLACEMENT` / foreground from the tray callback — not egui-only repaint); **退出** quits. Serial push and keep-awake keep running while hidden.
