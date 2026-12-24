@@ -1,0 +1,26 @@
+{
+  "port": "COM31",
+  "wallpaper": 4,
+  "wallpaper_auto": true,
+  "wallpaper_random": true,
+  "wallpaper_seconds": 60,
+  "prevent_sleep": true,
+  "mode": {
+    "battery": "gauge",
+    "cores": "off",
+    "cpu": "gauge",
+    "disk": "gauge",
+    "diskIO": "text",
+    "gpu": "gauge",
+    "host": "text",
+    "ip": "text",
+    "load": "text",
+    "memory": "gauge",
+    "model": "off",
+    "net": "off",
+    "pressure": "text",
+    "swap": "off",
+    "top": "text",
+    "uptime": "text"
+  }
+}

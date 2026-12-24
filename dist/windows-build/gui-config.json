@@ -1,0 +1,24 @@
+{
+  "gauges": [
+    "cpu",
+    "gpu",
+    "memory",
+    "disk",
+    "battery"
+  ],
+  "interval": 1000,
+  "port": "COM31",
+  "protocol": "shmi",
+  "texts": [
+    "uptime",
+    "pressure",
+    "diskIO",
+    "load",
+    "ip",
+    "top"
+  ],
+  "wallpaper": 4,
+  "wallpaper_auto": true,
+  "wallpaper_random": true,
+  "wallpaper_seconds": 60
+}

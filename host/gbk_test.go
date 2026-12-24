@@ -17,6 +17,9 @@ func TestToPanelRingTitles(t *testing.T) {
 		{"型号", "\xd0\xcd\xba\xc5"},
 		{"充电", "\xb3\xe4\xb5\xe7"},
 		{"无", "\xce\xde"},
+		{"正常", "\xd5\xfd\xb3\xa3"},
+		{"警告", "\xbe\xaf\xb8\xe6"},
+		{"临界", "\xc1\xd9\xbd\xe7"},
 	}
 	for _, tc := range cases {
 		got := toPanel(tc.in)

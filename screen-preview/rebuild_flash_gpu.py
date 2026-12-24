@@ -80,6 +80,31 @@ def decode_rgb565_be_column_major(raw: bytes, w: int, h: int) -> Image.Image:
     return im
 
 
+def _add_picture(
+    sbin: bytearray,
+    idx: bytearray,
+    jpgs: dict[int, bytes],
+    file_off: int,
+    slot: int,
+    im: Image.Image,
+    preview: bytes,
+) -> int:
+    w, h = im.size
+    payload = rgb565_be_column_major(im)
+    expect = w * h * 2
+    if len(payload) != expect:
+        raise SystemExit(f"pic{slot} bad payload size {len(payload)}")
+    check = decode_rgb565_be_column_major(payload, w, h)
+    if check.size != (w, h):
+        raise SystemExit(f"pic{slot} decode size mismatch {check.size}")
+    flash_off = FLASH_BASE + file_off
+    idx += struct.pack(">HHI", w, h, flash_off)
+    sbin += payload
+    jpgs[slot] = preview
+    print(f"pic{slot}: {w}x{h} rgb565={len(payload)} flash=0x{flash_off:X} order=col-major-be")
+    return file_off + len(payload)
+
+
 def build_pictures() -> tuple[bytes, bytes, dict[int, bytes]]:
     sbin = bytearray()
     idx = bytearray()
@@ -92,20 +117,21 @@ def build_pictures() -> tuple[bytes, bytes, dict[int, bytes]]:
         im = Image.open(path)
         if im.size != (400, 240):
             raise SystemExit(f"{path} size {im.size}, expected 400x240")
-        payload = rgb565_be_column_major(im)
-        expect = 400 * 240 * 2
-        if len(payload) != expect:
-            raise SystemExit(f"bad payload size {len(payload)}")
-        # Round-trip sanity: decoded preview must keep landscape 400x240 geometry.
-        check = decode_rgb565_be_column_major(payload, 400, 240)
-        if check.size != (400, 240):
-            raise SystemExit(f"decode size mismatch {check.size}")
-        flash_off = FLASH_BASE + file_off
-        idx += struct.pack(">HHI", 400, 240, flash_off)
-        sbin += payload
-        jpgs[i] = path.read_bytes()
-        print(f"pic{i}: jpg={path.stat().st_size} rgb565={len(payload)} flash=0x{flash_off:X} order=col-major-be")
-        file_off += len(payload)
+        file_off = _add_picture(sbin, idx, jpgs, file_off, i, im, path.read_bytes())
+    # Ring ICON sheets 7–12 (612×340), one per wallpaper. Host ICON(...,9,5,...).
+    for i in range(7, 13):
+        path = PIC_SRC / "rings" / f"{i}.png"
+        im = Image.open(path)
+        if im.size != (612, 340):
+            raise SystemExit(f"{path} size {im.size}, expected 612x340")
+        preview_path = path.with_suffix(".jpg")
+        rgb = im.convert("RGB")
+        from io import BytesIO
+
+        buf = BytesIO()
+        rgb.save(buf, format="JPEG", quality=85)
+        file_off = _add_picture(sbin, idx, jpgs, file_off, i, rgb, buf.getvalue())
+        _ = preview_path
     if len(idx) > IDX_SIZE:
         raise SystemExit("idx too large")
     idx += b"\xff" * (IDX_SIZE - len(idx))
@@ -125,7 +151,7 @@ def main() -> None:
     idx, sbin, jpgs = build_pictures()
     keys, settings = load_settings()
 
-    settings["PrjName"] = "MacStatus Wallpapers"
+    settings["PrjName"] = "MacStatus GPU36ATP"
     settings["PrjFileName"] = "MacStatus.gpu"
     if "PPICN" in settings:
         settings["PPICN"] = str(len(jpgs))
@@ -151,7 +177,7 @@ def main() -> None:
             "temp/rom.bin",
             "temp/hz24.sbin",
             "temp/hz32.sbin",
-            "temp/hz48.sbin",
+            # Omit hz48: GPU36ATP / GPU400X240 8MB budget cannot hold hz48 + 12 RGB565 pics.
             "temp/mini.idx",
             "temp/mini.sbin",
             "temp/srf.ini",
@@ -212,54 +238,11 @@ def main() -> None:
         assert "temp/prj.ini.val" in names
         assert "temp/pic.idx" in names
         assert "temp/pic.sbin" in names
-        assert z.getinfo("temp/pic.sbin").file_size == 400 * 240 * 2 * 6
+        expect_sbin = 400 * 240 * 2 * 6 + 612 * 340 * 2 * 6
+        assert z.getinfo("temp/pic.sbin").file_size == expect_sbin
         assert z.getinfo("temp/pic.idx").file_size == IDX_SIZE
-        print("zip entries", len(names))
-
-    doc = f"""---
-cursor:
-  subagentId: "bc-706b9052-f099-556b-8408-37b5a2317b5b"
----
-
-# macmini-status-screen `.gpu`（列优先 RGB565，修复方向/模糊）
-
-## 显示问题与根因
-
-1. **黑屏（已修）：** 仅有页面 `PIC` 命令、无 `pic.sbin` 时上传页面会黑屏。
-2. **方向不对 + 模糊（本次）：** 上一版 `pic.sbin` 按 **行优先** 写入 RGB565。对照 `sample.gpu` 反解，厂商格式是 **列优先（x 外层、y 内层）+ RGB565 big-endian**。行优先会导致画面错位/扭曲，看起来像方向错误和发糊。
-
-源 JPEG 本身已是正确的 400×240，无额外缩放；不是宽高写反，也不是插值放大问题。
-
-## 本次重建
-
-参照 `C:\\Users\\Mars\\Documents\\Codex\\2026-11-22\\www\\work\\sample.gpu`：
-
-- 页面元数据：`temp/prj.ini.key` + `temp/prj.ini.val`
-- 图片：6 张 400×240 → **RGB565 BE + column-major** → `temp/pic.sbin`
-- 索引：`temp/pic.idx`（`width,height,flash_offset`，`flash_offset=0x100000+file_off`）
-- 预览 JPEG：`temp/pic/1.jpg`…`6.jpg`
-- 附带 sample 字库/ROM，便于 GpuMaker 打开
-
-页面 1–6 命令：`CLS(0);` + `PIC(0,0,n);`
-
-## 文件
-
-| 路径 | 说明 |
-| --- | --- |
-| `D:\\Work\\macmini-status-screen-gpu\\MacStatus.gpu` | 主工程包（{(OUT_LOCAL / 'MacStatus.gpu').stat().st_size} 字节） |
-| `D:\\Work\\macmini-status-screen-gpu\\MacStatusProject\\` | 源工程目录（`pic/` + `src/*.str`），可备用 |
-| `D:\\Work\\macmini-status-screen\\gpu\\MacStatus.gpu` | 仓库本地副本（未开 PR） |
-| store media | `{STORE_MEDIA}` |
-
-## 上传建议
-
-1. GpuMaker 打开新的 `MacStatus.gpu`
-2. 确认图片 1–6 可见
-3. **先上传图片，再上传页面信息**（两者都要）
-4. 串口发送 `PIC(0,0,1);` 或 `SPG(1);` 验证非黑屏
-"""
-    STORE_DOCS.write_text(doc, encoding="utf-8")
-    print("doc", STORE_DOCS)
+        assert "temp/hz48.sbin" not in names
+        print("zip entries", len(names), "pic.sbin", expect_sbin)
 
 
 if __name__ == "__main__":

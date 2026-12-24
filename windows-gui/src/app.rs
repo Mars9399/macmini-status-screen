@@ -198,6 +198,134 @@ impl MacStatusApp {
         }
     }
 
+    /// Mirror panel-side touch: engine writes wallpaper/gauges into gui-config.json.
+    fn follow_engine_touch(&mut self) {
+        if !self.display_on || self.show_settings {
+            return;
+        }
+        let Some(dir) = self.prefs_path.parent() else {
+            return;
+        };
+        let path = dir.join("gui-config.json");
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            return;
+        };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            return;
+        };
+        let mut dirty = false;
+        if let Some(w) = v.get("wallpaper").and_then(|x| x.as_u64()) {
+            let w = w as u8;
+            if (1..=6).contains(&w) && w != self.prefs.wallpaper {
+                self.prefs.wallpaper = w;
+                self.draft.wallpaper = w;
+                self.wallpaper_loaded = 0;
+                dirty = true;
+            }
+        }
+        if let Some(auto) = v.get("wallpaper_auto").and_then(|x| x.as_bool()) {
+            if auto != self.prefs.wallpaper_auto {
+                self.prefs.wallpaper_auto = auto;
+                self.draft.wallpaper_auto = auto;
+                dirty = true;
+            }
+        }
+        if let Some(arr) = v.get("gauges").and_then(|x| x.as_array()) {
+            let gauges: Vec<String> = arr
+                .iter()
+                .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                .collect();
+            let (cur, _) = self.prefs.gauges_and_texts();
+            let cur_s: Vec<String> = cur.iter().map(|s| s.to_string()).collect();
+            if !gauges.is_empty() && gauges != cur_s {
+                for m in METRICS {
+                    if gauges.iter().any(|g| g == m.key) {
+                        self.prefs.mode.insert(m.key.to_string(), ShowAs::Gauge);
+                    } else if self.prefs.style(m.key) == ShowAs::Gauge {
+                        self.prefs.mode.insert(m.key.to_string(), ShowAs::Text);
+                    }
+                }
+                self.draft = self.prefs.clone();
+                dirty = true;
+            }
+        }
+        if dirty {
+            self.prefs.save(&self.prefs_path);
+            self.reshuffle_inks();
+        }
+    }
+
+    fn apply_preview_touch(&mut self, px: f32, py: f32) {
+        let x = px as i32;
+        let y = py as i32;
+        let (gauges, _) = self.prefs.gauges_and_texts();
+        let centers = gauge_centers(gauges.len());
+        if y <= 35 {
+            if x < 200 {
+                self.prefs.wallpaper = if self.prefs.wallpaper <= 1 {
+                    6
+                } else {
+                    self.prefs.wallpaper - 1
+                };
+            } else {
+                self.prefs.wallpaper = self.prefs.wallpaper % 6 + 1;
+            }
+        } else if y >= 156 {
+            if x < 200 {
+                self.prefs.wallpaper_auto = !self.prefs.wallpaper_auto;
+            } else {
+                self.prefs.wallpaper = self.prefs.wallpaper % 6 + 1;
+            }
+        } else {
+            let mut hit = None;
+            for (i, cx) in centers.iter().enumerate() {
+                if (x as f32) >= cx - 36.0
+                    && (x as f32) <= cx + 36.0
+                    && y >= 52
+                    && y <= 140
+                {
+                    hit = Some(i);
+                    break;
+                }
+            }
+            if let Some(slot) = hit {
+                self.cycle_preview_gauge(slot);
+            } else {
+                self.prefs.wallpaper = self.prefs.wallpaper % 6 + 1;
+            }
+        }
+        self.draft = self.prefs.clone();
+        self.wallpaper_loaded = 0;
+        self.prefs.save(&self.prefs_path);
+        if self.display_on {
+            self.engine.write_config(&self.prefs);
+        }
+        self.reshuffle_inks();
+    }
+
+    fn cycle_preview_gauge(&mut self, slot: usize) {
+        const POOL: [&str; 7] = ["cpu", "gpu", "memory", "disk", "net", "swap", "battery"];
+        let (gauges, _) = self.prefs.gauges_and_texts();
+        if slot >= gauges.len() {
+            return;
+        }
+        let cur = gauges[slot];
+        let start = POOL.iter().position(|k| *k == cur).unwrap_or(0);
+        let mut next = cur;
+        for step in 1..=POOL.len() {
+            let cand = POOL[(start + step) % POOL.len()];
+            if !gauges.iter().enumerate().any(|(i, g)| i != slot && *g == cand) {
+                next = cand;
+                break;
+            }
+        }
+        if next == cur {
+            return;
+        }
+        self.prefs.mode.insert(cur.to_string(), ShowAs::Text);
+        self.prefs.mode.insert(next.to_string(), ShowAs::Gauge);
+    }
+
     fn rotate_wallpaper(&mut self, force_random: bool) {
         let mut prefs = self.prefs.clone();
         if force_random {
@@ -650,6 +778,8 @@ impl eframe::App for MacStatusApp {
         let tray_hidden = false;
         self.tray_idle.store(tray_hidden, Ordering::Relaxed);
 
+        self.follow_engine_touch();
+
         // Tray-hidden: panel engine keeps running alone; freeze desktop sample/paint.
         if !tray_hidden && self.last_tick.elapsed() >= Duration::from_millis(1000) {
             let need = self.sample_need();
@@ -718,10 +848,17 @@ impl eframe::App for MacStatusApp {
                 let avail = ui.available_size();
                 let panel_size = Vec2::new(PANEL_W * SCALE, PANEL_H * SCALE);
                 let offset = Vec2::new(((avail.x - panel_size.x) * 0.5).max(0.0), 4.0);
-                let (allocated, _resp) =
-                    ui.allocate_exact_size(panel_size + Vec2::new(0.0, offset.y), Sense::hover());
+                let (allocated, resp) =
+                    ui.allocate_exact_size(panel_size + Vec2::new(0.0, offset.y), Sense::click());
                 let rect = Rect::from_min_size(allocated.min + offset, panel_size);
                 self.paint_panel(ui, rect);
+                if resp.clicked() {
+                    if let Some(pos) = resp.interact_pointer_pos() {
+                        let px = ((pos.x - rect.min.x) / SCALE).clamp(0.0, PANEL_W - 1.0);
+                        let py = ((pos.y - rect.min.y) / SCALE).clamp(0.0, PANEL_H - 1.0);
+                        self.apply_preview_touch(px, py);
+                    }
+                }
             });
     }
 

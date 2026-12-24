@@ -197,6 +197,7 @@ fn simple_rand() -> u32 {
 #[derive(Debug, Serialize)]
 pub struct EngineConfig<'a> {
     pub port: &'a str,
+    pub protocol: &'a str,
     pub wallpaper: u8,
     pub wallpaper_auto: bool,
     pub wallpaper_random: bool,

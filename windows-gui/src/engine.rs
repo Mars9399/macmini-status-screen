@@ -53,6 +53,7 @@ impl Engine {
         texts.retain(|t| *t != "host");
         let cfg = EngineConfig {
             port: &prefs.port,
+            protocol: "shmi",
             wallpaper: prefs.wallpaper,
             wallpaper_auto: prefs.wallpaper_auto,
             wallpaper_random: prefs.wallpaper_random,
