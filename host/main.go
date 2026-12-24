@@ -12,6 +12,7 @@ import (
 
 type config struct {
 	Port             string   `json:"port"`
+	Protocol         string   `json:"protocol"`
 	Wallpaper        int      `json:"wallpaper"`
 	WallpaperAuto    bool     `json:"wallpaper_auto"`
 	WallpaperRandom  bool     `json:"wallpaper_random"`
@@ -19,6 +20,10 @@ type config struct {
 	Gauges           []string `json:"gauges"`
 	Texts            []string `json:"texts"`
 	Interval         int      `json:"interval"`
+}
+
+func (c config) shmi() bool {
+	return strings.EqualFold(strings.TrimSpace(c.Protocol), "shmi")
 }
 
 func main() {
@@ -35,7 +40,11 @@ func main() {
 	defer serial.close()
 	view := newPanel(serial, cfg.Wallpaper)
 	view.gauges = append([]string{}, cfg.Gauges...)
-	view.setup()
+	if cfg.shmi() {
+		view.setupSHMI(cfg)
+	} else {
+		view.setup()
+	}
 	interval := time.Duration(cfg.Interval) * time.Millisecond
 	if interval < 500*time.Millisecond {
 		interval = time.Second
@@ -57,7 +66,11 @@ func main() {
 			}
 			if latest.Wallpaper >= 1 && latest.Wallpaper <= 6 && latest.Wallpaper != cfg.Wallpaper {
 				cfg.Wallpaper = latest.Wallpaper
-				view.showPicture(cfg.Wallpaper)
+				if cfg.shmi() {
+					view.sendWallSHMI(cfg.Wallpaper)
+				} else {
+					view.showPicture(cfg.Wallpaper)
+				}
 				nextWall = time.Now().Add(wallEvery)
 				externalWall = true
 			}
@@ -66,25 +79,37 @@ func main() {
 			if !sameStrings(newGauges, cfg.Gauges) || !sameStrings(newTexts, cfg.Texts) {
 				cfg.Gauges, cfg.Texts = newGauges, newTexts
 				view.gauges = append([]string{}, cfg.Gauges...)
-				// Match Mac layoutChanged: wipe caches + repaint wallpaper so captions remap.
-				view.resetLayout(true)
+				if cfg.shmi() {
+					view.setupSHMI(cfg)
+				} else {
+					// Match Mac layoutChanged: wipe caches + repaint wallpaper so captions remap.
+					view.resetLayout(true)
+				}
 			}
 		}
-		if handleTouch(view, *path, &cfg) {
+		if !cfg.shmi() && handleTouch(view, *path, &cfg) {
 			view.gauges = append([]string{}, cfg.Gauges...)
 		}
 		// Headless auto-rotate when GUI is not driving the change this tick.
 		if !externalWall && cfg.WallpaperAuto && time.Now().After(nextWall) {
 			cfg.Wallpaper = nextWallpaper(cfg.Wallpaper, cfg.WallpaperRandom, rng)
-			view.showPicture(cfg.Wallpaper)
+			if cfg.shmi() {
+				view.sendWallSHMI(cfg.Wallpaper)
+			} else {
+				view.showPicture(cfg.Wallpaper)
+			}
 			nextWall = time.Now().Add(wallEvery)
 			// Persist so GUI mirror can follow if it reloads prefs later.
 			persistState(*path, cfg)
 		}
-		view.draw(collect(), cfg.Gauges, cfg.Texts)
+		if cfg.shmi() {
+			view.pushSHMI(collect())
+		} else {
+			view.draw(collect(), cfg.Gauges, cfg.Texts)
+		}
 		deadline := time.Now().Add(interval)
 		for time.Now().Before(deadline) {
-			if handleTouch(view, *path, &cfg) {
+			if !cfg.shmi() && handleTouch(view, *path, &cfg) {
 				view.gauges = append([]string{}, cfg.Gauges...)
 				view.draw(collect(), cfg.Gauges, cfg.Texts)
 			}

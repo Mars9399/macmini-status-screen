@@ -34,7 +34,8 @@ Mars Xu 的 Mac mini 状态副屏项目：主机通过 **USART 串口** 驱动 S
 
 ## 硬件与 `.gpu` 要点
 
-- 目标面板为 **GPU36ATP / 36ATP**（3.6 吋电阻触摸，400×240，8MB）。闪存预算约 **8MB**；本包省略 `hz48.sbin`。圆环 ICON 图集保持 **9 帧**（约 612×340），与主机 `ICON(xs=9,…)` 一致。若硬件是原生 SHMICTRL-36AP-TP，需先刷成 UsartGPU II 再用 GpuMaker。
+- 原生 **SHMICTRL-36AP-TP / 36APTP**（3.6 吋电阻触摸，400×240，2MB）使用 sHMIctrl 工程 `shmi/36aptp/`，产物为 `MacStatus.sz` 与 `rom.bin`。主机在 `gui-config.json` 写 `"protocol": "shmi"` 后，向屏 APP 发送无空格的 CMD 绑定（`$"cpu"="12%";`），不再发 `PIC` / `ICON` / `DS12`。
+- 旧目标 **GPU36ATP / 36ATP**（同尺寸，8MB）仍走 GpuMaker `.gpu`。该路径的闪存预算约 **8MB**；本包省略 `hz48.sbin`。圆环 ICON 图集保持 **9 帧**（约 612×340），与主机 `ICON(xs=9,…)` 一致。
 - GpuMaker 可识别的 `.gpu` 需按 **Codex 2026-11-22** 工程模式打包（参考 `RouterScreen.gpu`）：
   - zip 内含 `temp/prj.ini.key` + `temp/prj.ini.val`（`prj.ini` 为 **GBK / CRLF**）
   - 必须带图片闪存：`temp/pic.idx`、`temp/pic.sbin`，以及页面（`src`）
