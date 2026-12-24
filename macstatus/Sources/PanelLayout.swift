@@ -71,10 +71,8 @@ enum PanelLayout {
     static let ringHotTop = 52
     static let ringHotBottom = 140
 
-    static func ringHotRect(slot: Int) -> (x1: Int, y1: Int, x2: Int, y2: Int)? {
-        guard slot >= 0, slot < ringSlotXs.count else { return nil }
-        let cx = ringSlotXs[slot]
-        return (
+    static func ringHotRect(centerX cx: Int) -> (x1: Int, y1: Int, x2: Int, y2: Int) {
+        (
             clamp(cx - ringHotHalfW, min: 0, max: lastX),
             ringHotTop,
             clamp(cx + ringHotHalfW, min: 0, max: lastX),
@@ -87,18 +85,18 @@ enum PanelLayout {
     static let dockLeftHot = (x1: 6, y1: 156, x2: 199, y2: 235)
     static let dockRightHot = (x1: 200, y1: 156, x2: 393, y2: 235)
 
-    /// Map a coordinate-mode tap onto the same BN numbers as hotzone mode.
-    static func hotzone(atX x: Int, y: Int, activeSlots: [Int]) -> Int {
-        for slot in activeSlots {
-            if let rect = ringHotRect(slot: slot),
-               x >= rect.x1, x <= rect.x2, y >= rect.y1, y <= rect.y2 {
-                return slot + 1
+    /// Map a coordinate-mode tap onto the same BN numbers as Windows `actionFromXY`.
+    /// Ring BN is drawn-gauge order (1…n), not the physical ICON slot.
+    static func hotzone(atX x: Int, y: Int, gaugeCount: Int) -> Int {
+        if y <= 35 { return x < 200 ? 6 : 7 }
+        if y >= 156 { return x < 200 ? 8 : 9 }
+        let centers = gaugeHoles(gaugeCount)
+        for (index, cx) in centers.enumerated() {
+            let rect = ringHotRect(centerX: cx)
+            if x >= rect.x1, x <= rect.x2, y >= rect.y1, y <= rect.y2 {
+                return index + 1
             }
         }
-        if hit(x, y, topLeftHot) { return 6 }
-        if hit(x, y, topRightHot) { return 7 }
-        if hit(x, y, dockLeftHot) { return 8 }
-        if hit(x, y, dockRightHot) { return 9 }
         return 0
     }
 

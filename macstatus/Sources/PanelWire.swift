@@ -64,7 +64,7 @@ final class PanelWire {
     /// Touch setup on a non-touch panel may return error/timeout; drawing continues.
     @discardableResult
     func goOptional(_ cmd: String) -> Bool {
-        send(cmd, countFail: false)
+        send(cmd, countFail: false, wait: 0.28)
     }
 
     /// Pull unsolicited bytes (touch / echo) without sending a command.
@@ -156,7 +156,7 @@ final class PanelWire {
 
     // MARK: - Private
 
-    private func send(_ cmd: String, countFail: Bool) -> Bool {
+    private func send(_ cmd: String, countFail: Bool, wait: TimeInterval = 0.6) -> Bool {
         guard fd >= 0 else { return false }
         let enc = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)))
         var data = cmd.data(using: enc) ?? Data(cmd.utf8)
@@ -164,15 +164,15 @@ final class PanelWire {
         data.withUnsafeBytes { buf in
             if let base = buf.baseAddress { _ = Darwin.write(fd, base, buf.count) }
         }
-        let ok = waitAck()
+        let ok = waitAck(timeout: wait)
         if !ok && countFail { fails += 1 }
         return ok
     }
 
-    private func waitAck() -> Bool {
+    private func waitAck(timeout: TimeInterval) -> Bool {
         switch ackPolicy {
         case .waitOK:
-            return readOK()
+            return readOK(timeout: timeout)
         case .delayMs(let ms):
             usleep(useconds_t(max(1, ms) * 1000))
             readAvailable()
@@ -182,15 +182,26 @@ final class PanelWire {
     }
 
     /// Wait for `OK`, but first peel `[BN:]` / `[TP:]` frames out of the same buffer.
-    private func readOK() -> Bool {
-        let deadline = Date().addingTimeInterval(0.6)
+    /// Panel `error` (non-touch TPN/BTN) fails the command without clearing touch bytes.
+    private func readOK(timeout: TimeInterval) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {
             readAvailable()
             harvestTouches()
             if consumeOK() { return true }
+            if consumeError() { return false }
             usleep(4000)
         }
         return false
+    }
+
+    private func consumeError() -> Bool {
+        guard let text = String(data: rx, encoding: .ascii) ?? String(data: rx, encoding: .isoLatin1) else {
+            return false
+        }
+        guard text.lowercased().contains("error") else { return false }
+        rx.removeAll()
+        return true
     }
 
     private func consumeOK() -> Bool {

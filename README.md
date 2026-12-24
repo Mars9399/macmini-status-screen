@@ -51,7 +51,7 @@ Mars Xu 的 Mac mini 状态副屏项目：主机通过 **USART 串口** 驱动 4
 python screen-preview/rebuild_flash_gpu.py
 ```
 
-串口参数：主机侧一般为 **115200 8N1**。
+串口参数：主机侧一般为 **115200 8N1**。触摸屏需同时接 TX 与 RX。Mac 宿主在 `CLS` 后发送 `TPN(0)`、按画出的环槽布隐藏 `BTN`（宽高小于 255），再 `TPN(2)`；抬笔回传 `[BN:n]`。`BTN`/`TPN(2)` 被拒时改用 `TPN(1)`，回传 `[TP:x,y]`。点环循环该槽指标；顶栏左/右切上一张/下一张壁纸；底栏左开关自动换壁纸。刷屏包以 Windows 端新产出的 `MacStatus.gpu` 为准，本 Mac 宿主改动不另打冲突 `.gpu`。
 
 ---
 

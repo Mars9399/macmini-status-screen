@@ -21,7 +21,7 @@ final class SerialPanel {
     private var glyphs: [String: Glyph] = [:]
     private var inks: [String: (label: Int, value: Int)] = [:]
     private var touchTimer: DispatchSourceTimer?
-    private var armedSlots: [Int] = []
+    private var armedGaugeCount = 0
     private var touchArmed = false
     /// Non-touch panels reject TPN/BTN; skip further hotzone traffic after the first miss.
     private var touchUsable = true
@@ -179,7 +179,7 @@ final class SerialPanel {
     private func handleTouchesLocked(_ touches: [PanelTouch]) {
         for var touch in touches {
             if touch.hotzone == nil {
-                touch.hotzone = PanelLayout.hotzone(atX: touch.x, y: touch.y, activeSlots: armedSlots)
+                touch.hotzone = PanelLayout.hotzone(atX: touch.x, y: touch.y, gaugeCount: armedGaugeCount)
             }
             lastTouch = touch
             onTouch?(touch)
@@ -197,7 +197,7 @@ final class SerialPanel {
         ready = false
         touchArmed = false
         touchUsable = true
-        armedSlots = []
+        armedGaugeCount = 0
     }
 
     @discardableResult
@@ -257,35 +257,46 @@ final class SerialPanel {
     /// CLS / wallpaper / layout reset turns touch off. Reinstall hidden BTN zones.
     private func armHotzonesLocked() {
         guard touchUsable else { return }
-        if !wire.goOptional(wire.cmdTouchOff()) {
-            touchUsable = false
-            touchArmed = false
-            return
-        }
+        // CLS / wallpaper / layout turns touch off; program zones while TPN(0).
+        _ = wire.goOptional(wire.cmdTouchOff())
         let gauges = lastSnap.map { gaugeItems($0) } ?? []
-        let holes = PanelLayout.gaugeHoles(max(gauges.count, 1))
-        var activeSlots: [Int] = []
-        if !gauges.isEmpty {
-            for cx in holes {
-                guard let slot = PanelLayout.iconRow(forHoleX: cx),
-                      let rect = PanelLayout.ringHotRect(slot: slot) else { continue }
-                activeSlots.append(slot)
-                _ = wire.goOptional(wire.cmdHotzone(slot + 1, x1: rect.x1, y1: rect.y1, x2: rect.x2, y2: rect.y2))
+        let holes = gauges.isEmpty ? [] : PanelLayout.gaugeHoles(gauges.count)
+        var ok = true
+        for (index, cx) in holes.enumerated() {
+            let rect = PanelLayout.ringHotRect(centerX: cx)
+            if !wire.goOptional(wire.cmdHotzone(index + 1, x1: rect.x1, y1: rect.y1, x2: rect.x2, y2: rect.y2)) {
+                ok = false
+                break
             }
         }
-        let topL = PanelLayout.topLeftHot
-        let topR = PanelLayout.topRightHot
-        let dockL = PanelLayout.dockLeftHot
-        let dockR = PanelLayout.dockRightHot
-        _ = wire.goOptional(wire.cmdHotzone(6, x1: topL.x1, y1: topL.y1, x2: topL.x2, y2: topL.y2))
-        _ = wire.goOptional(wire.cmdHotzone(7, x1: topR.x1, y1: topR.y1, x2: topR.x2, y2: topR.y2))
-        _ = wire.goOptional(wire.cmdHotzone(8, x1: dockL.x1, y1: dockL.y1, x2: dockL.x2, y2: dockL.y2))
-        _ = wire.goOptional(wire.cmdHotzone(9, x1: dockR.x1, y1: dockR.y1, x2: dockR.x2, y2: dockR.y2))
-        if !wire.goOptional(wire.cmdTouchHotzoneMode()) {
-            _ = wire.goOptional(wire.cmdTouchCoordMode())
+        if ok {
+            let zones: [(Int, (x1: Int, y1: Int, x2: Int, y2: Int))] = [
+                (6, PanelLayout.topLeftHot),
+                (7, PanelLayout.topRightHot),
+                (8, PanelLayout.dockLeftHot),
+                (9, PanelLayout.dockRightHot),
+            ]
+            for (n, rect) in zones {
+                if !wire.goOptional(wire.cmdHotzone(n, x1: rect.x1, y1: rect.y1, x2: rect.x2, y2: rect.y2)) {
+                    ok = false
+                    break
+                }
+            }
         }
-        armedSlots = activeSlots
-        touchArmed = true
+        if ok, wire.goOptional(wire.cmdTouchHotzoneMode()) {
+            armedGaugeCount = gauges.count
+            touchArmed = true
+            return
+        }
+        // BTN / TPN(2) rejected: fall back to coordinate reports, same as Windows.
+        if wire.goOptional(wire.cmdTouchCoordMode()) {
+            armedGaugeCount = gauges.count
+            touchArmed = true
+            return
+        }
+        touchUsable = false
+        touchArmed = false
+        armedGaugeCount = 0
     }
 
     private func rgb(_ r: Int, _ g: Int, _ b: Int) -> Int {

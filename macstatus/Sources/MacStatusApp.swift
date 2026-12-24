@@ -96,7 +96,8 @@ final class AppModel: ObservableObject {
     /// GPU36ATP hotzones: BN 1–5 cycle that ring metric; 6 prev wallpaper;
     /// 7/9/0 next wallpaper; 8 toggle wallpaper auto-rotate.
     private func handlePanelTouch(_ touch: PanelTouch) {
-        let bn = touch.hotzone ?? PanelLayout.hotzone(atX: touch.x, y: touch.y, activeSlots: Array(0..<5))
+        let gaugeCount = Metric.allCases.filter { prefs.style(for: $0) == .gauge }.prefix(ScreenPrefs.gaugeLimit).count
+        let bn = touch.hotzone ?? PanelLayout.hotzone(atX: touch.x, y: touch.y, gaugeCount: gaugeCount)
         lastTouch = "触摸 BN\(bn)"
         guard displayOn else { return }
         switch bn {
@@ -108,6 +109,7 @@ final class AppModel: ObservableObject {
             setDynamicBackground(!prefs.dynamicBackground)
             lastTouch = prefs.dynamicBackground ? "壁纸轮换开" : "壁纸轮换关"
         default:
+            // 7 / 9 / 0 / 32 → next wallpaper, matching Windows handleTouch.
             stepWallpaper(1)
         }
     }
@@ -122,22 +124,19 @@ final class AppModel: ObservableObject {
 
     private func cycleGauge(slot: Int) {
         let shown = Metric.allCases.filter { prefs.style(for: $0) == .gauge }.prefix(ScreenPrefs.gaugeLimit).map { $0 }
-        let holes = PanelLayout.gaugeHoles(shown.count)
-        guard slot >= 0, slot < PanelLayout.ringSlotXs.count else { return }
-        let cx = PanelLayout.ringSlotXs[slot]
-        guard let hole = holes.firstIndex(of: cx), hole < shown.count else { return }
-        let current = shown[hole]
+        guard slot >= 0, slot < shown.count else { return }
+        let current = shown[slot]
         let pool = Metric.allCases.filter(\.canGauge)
         guard let start = pool.firstIndex(of: current) else { return }
         var replacement: Metric?
         for offset in 1...pool.count {
             let candidate = pool[(start + offset) % pool.count]
-            if !shown.contains(candidate) {
+            if !shown.enumerated().contains(where: { $0.offset != slot && $0.element == candidate }) {
                 replacement = candidate
                 break
             }
         }
-        guard let next = replacement else { return }
+        guard let next = replacement, next != current else { return }
         var updated = prefs
         updated.mode[current] = .text
         updated.mode[next] = .gauge
