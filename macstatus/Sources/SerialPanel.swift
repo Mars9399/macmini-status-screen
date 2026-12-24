@@ -1,20 +1,13 @@
 import Darwin
 import Foundation
 
-/// Draws the 400×240 panel. Text uses DS12/DS16 with SBC set to the surface
-/// color, so glyphs blend in instead of LABL painting an opaque box.
+/// Draws the 400×240 (36aptp) panel. Text uses DS12/DS16 with SBC set to the
+/// surface color, so glyphs blend in instead of LABL painting an opaque box.
+/// Serial opcodes live in `PanelWire`; pixel geometry lives in `PanelLayout`.
 final class SerialPanel {
     private static let ringSteps = 48
-    private static let ringCell = 68
-    /// 9 frames × 5 rows → 612×340 sheets (fits GPU400X240_8M). Hub % is live via paintRingPercent.
-    /// Do not raise frame count without keeping pic width compatible with flashed ICON sheets —
-    /// ICON(xs=frames) against a narrower flash (or truncated 8M payload) mis-slices cells and stacks rings.
-    private static let ringFrames = 9
-    /// Flashed ICON sheets (pic 7–12) are cropped per fixed slot X. Row must match that hole.
-    private static let ringSlotXs = [52, 126, 200, 274, 348]
-    private static let ringIconRows = 5
     private let queue = DispatchQueue(label: "macstatus.serial")
-    private var fd: Int32 = -1
+    private let wire = PanelWire()
     private var port: String?
     private var rings: [String: Int] = [:]
     private var lastSnap: Snapshot?
@@ -27,6 +20,13 @@ final class SerialPanel {
     private var ringIcons = true
     private var glyphs: [String: Glyph] = [:]
     private var inks: [String: (label: Int, value: Int)] = [:]
+    private var touchTimer: DispatchSourceTimer?
+    private var armedSlots: [Int] = []
+    private var touchArmed = false
+    /// Non-touch panels reject TPN/BTN; skip further hotzone traffic after the first miss.
+    private var touchUsable = true
+    private(set) var lastTouch: PanelTouch?
+    var onTouch: ((PanelTouch) -> Void)?
 
     private struct Glyph {
         var x: Int
@@ -39,37 +39,38 @@ final class SerialPanel {
         var size: Int
     }
     private(set) var frames = 0
-    private(set) var fails = 0
-    private(set) var lastError = ""
+    var fails: Int { wire.fails }
+    var lastError: String { wire.lastError }
 
-    var isOpen: Bool { fd >= 0 }
+    var isOpen: Bool { wire.isOpen }
 
     func connect(_ path: String, picture: Int) {
         self.picture = picture
         queue.async {
             self.closeLocked()
-            self.fd = self.openPort(path)
-            if self.fd < 0 {
-                self.lastError = "无法打开 \(path)"
+            if !self.wire.open(path) {
+                self.wire.lastError = "无法打开 \(path)"
                 return
             }
             self.port = path
             self.resetCanvasLocked()
-            self.fails = 0
-            self.lastError = ""
+            self.wire.resetFails()
+            self.wire.lastError = ""
             self.setup()
             self.ready = true
             self.applyTheme(self.theme, clear: false)
             self.showWallpaperLocked()
+            self.startTouchPollLocked()
             if let snap = self.lastSnap {
                 self.draw(snap)
             }
+            self.armHotzonesLocked()
         }
     }
 
     func showPicture(_ id: Int) {
         queue.async {
-            guard self.fd >= 0, self.picture != id else {
+            guard self.wire.isOpen, self.picture != id else {
                 self.picture = id
                 return
             }
@@ -80,11 +81,17 @@ final class SerialPanel {
             if let snap = self.lastSnap {
                 self.draw(snap)
             }
+            self.armHotzonesLocked()
         }
     }
 
     func disconnect() {
         queue.async { self.closeLocked() }
+    }
+
+    /// Drain unsolicited serial bytes and dispatch decoded 400×240 touches.
+    func pollTouches() {
+        queue.async { self.handleTouchesLocked(self.wire.pollTouches()) }
     }
 
     func push(_ snap: Snapshot, prefs: ScreenPrefs, theme: ScreenTheme) {
@@ -93,7 +100,8 @@ final class SerialPanel {
             self.prefs = prefs
             self.theme = theme
             self.lastSnap = snap
-            guard self.fd >= 0 else { return }
+            guard self.wire.isOpen else { return }
+            let wasReady = self.ready
             if !self.ready {
                 self.setup()
                 self.ready = true
@@ -108,15 +116,19 @@ final class SerialPanel {
                 self.showWallpaperLocked()
             }
             self.draw(snap)
+            if layoutChanged || !wasReady || !self.touchArmed {
+                self.armHotzonesLocked()
+            }
+            self.handleTouchesLocked(self.wire.pollTouches())
             self.frames += 1
         }
     }
 
     private func applyTheme(_ theme: ScreenTheme, clear: Bool) {
-        go("SCC(8,\(rgb(theme.panel.r, theme.panel.g, theme.panel.b)));")
-        go("SCC(9,\(rgb(theme.bg.r, theme.bg.g, theme.bg.b)));")
+        go(wire.cmdSetColor(8, rgb(theme.panel.r, theme.panel.g, theme.panel.b)))
+        go(wire.cmdSetColor(9, rgb(theme.bg.r, theme.bg.g, theme.bg.b)))
         if clear {
-            go("CLS(9);")
+            go(wire.cmdClear(9))
             rings.removeAll()
             glyphs.removeAll()
         }
@@ -129,7 +141,7 @@ final class SerialPanel {
             (255, 180, 120), (160, 255, 190), (255, 230, 140), (140, 190, 255),
         ]
         for (offset, color) in bright.enumerated() {
-            go("SCC(\(20 + offset),\(rgb(color.0, color.1, color.2)));")
+            go(wire.cmdSetColor(20 + offset, rgb(color.0, color.1, color.2)))
         }
         var order = Array(0..<bright.count)
         order.shuffle()
@@ -141,10 +153,37 @@ final class SerialPanel {
     }
 
     private func closeLocked() {
-        if fd >= 0 { close(fd) }
-        fd = -1
+        stopTouchPollLocked()
+        wire.close()
         port = nil
         resetCanvasLocked()
+    }
+
+    private func startTouchPollLocked() {
+        stopTouchPollLocked()
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + .milliseconds(80), repeating: .milliseconds(80))
+        timer.setEventHandler { [weak self] in
+            guard let self, self.wire.isOpen else { return }
+            self.handleTouchesLocked(self.wire.pollTouches())
+        }
+        timer.resume()
+        touchTimer = timer
+    }
+
+    private func stopTouchPollLocked() {
+        touchTimer?.cancel()
+        touchTimer = nil
+    }
+
+    private func handleTouchesLocked(_ touches: [PanelTouch]) {
+        for var touch in touches {
+            if touch.hotzone == nil {
+                touch.hotzone = PanelLayout.hotzone(atX: touch.x, y: touch.y, activeSlots: armedSlots)
+            }
+            lastTouch = touch
+            onTouch?(touch)
+        }
     }
 
     /// Drop cached glyphs. The panel is blank after CLS/BPIC, so the next draw must paint everything.
@@ -156,52 +195,23 @@ final class SerialPanel {
         useLayer = false
         ringIcons = true
         ready = false
-    }
-
-    private func openPort(_ path: String) -> Int32 {
-        let fd = open(path, O_RDWR | O_NOCTTY | O_NONBLOCK)
-        if fd < 0 { return -1 }
-        var attrs = termios()
-        tcgetattr(fd, &attrs)
-        attrs.c_iflag = 0
-        attrs.c_oflag = 0
-        attrs.c_lflag = 0
-        attrs.c_cflag = tcflag_t(CS8 | CREAD | CLOCAL)
-        withUnsafeMutableBytes(of: &attrs.c_cc) { raw in
-            raw[16] = 0
-            raw[17] = 0
-        }
-        tcsetattr(fd, TCSANOW, &attrs)
-        var speed: UInt32 = 115200
-        ioctl(fd, 0x80045402, &speed)
-        var bits: UInt32 = 0
-        ioctl(fd, 0x4004746A, &bits)
-        bits &= ~UInt32(0x2 | 0x4)
-        ioctl(fd, 0x8004746D, &bits)
-        return fd
+        touchArmed = false
+        touchUsable = true
+        armedSlots = []
     }
 
     @discardableResult
     private func go(_ cmd: String) -> Bool {
-        guard fd >= 0 else { return false }
-        let enc = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)))
-        var data = cmd.data(using: enc) ?? Data(cmd.utf8)
-        data.append(contentsOf: [0x0d, 0x0a])
-        data.withUnsafeBytes { buf in
-            if let base = buf.baseAddress { _ = Darwin.write(fd, base, buf.count) }
-        }
-        let ok = readOK()
-        if !ok { fails += 1 }
-        return ok
+        wire.go(cmd)
     }
 
     /// Wallpaper covers the lower text area. No CLS/BOXF color fill there.
     private func showWallpaperLocked() {
-        if go("BPIC(1,0,0,\(picture));") {
+        if go(wire.cmdBackgroundPic(picture)) {
             useLayer = true
         } else {
             useLayer = false
-            go("PIC(0,0,\(picture));")
+            go(wire.cmdPic(picture))
         }
     }
 
@@ -209,37 +219,20 @@ final class SerialPanel {
     private func restoreWallpaper(x: Int, y: Int, w: Int, h: Int) {
         let width = max(1, w)
         let height = max(1, h)
-        if useLayer, go("CPIC(\(x),\(y),\(picture),\(x),\(y),\(width),\(height));") {
+        if useLayer, go(wire.cmdCropPic(x: x, y: y, picture: picture, w: width, h: height)) {
             return
         }
     }
 
     private func ptext(_ value: String, x: Int, y: Int, color: Int, size: Int) {
-        let clean = value.replacingOccurrences(of: "'", with: "").prefix(24)
-        let op = size <= 12 ? "PS12" : "PS16"
-        go("\(op)(1,\(x),\(y),'\(clean)',\(color),0,0);")
-    }
-
-    private func readOK() -> Bool {
-        let deadline = Date().addingTimeInterval(0.6)
-        var acc = Data()
-        while Date() < deadline {
-            var tmp = [UInt8](repeating: 0, count: 256)
-            let n = Darwin.read(fd, &tmp, tmp.count)
-            if n > 0 {
-                acc.append(contentsOf: tmp.prefix(n))
-                if acc.range(of: Data("OK".utf8)) != nil { return true }
-            } else {
-                usleep(4000)
-            }
-        }
-        return false
+        let clean = String(value.replacingOccurrences(of: "'", with: "").prefix(24))
+        go(wire.cmdLayerText(clean, x: x, y: y, color: color, size: size))
     }
 
     private func setup() {
-        go("STDM;")
+        go(wire.cmdEnterHostDraw())
         usleep(300_000)
-        go("DR0;")
+        go(wire.cmdDirection0())
         let colors: [(Int, Int)] = [
             (1, rgb(232, 236, 240)),
             (2, rgb(120, 132, 148)),
@@ -254,10 +247,45 @@ final class SerialPanel {
             (12, rgb(12, 14, 18)),
         ]
         for (index, color) in colors {
-            go("SCC(\(index),\(color));")
+            go(wire.cmdSetColor(index, color))
         }
-        go("SBC(9);")
-        go("CLS(9);")
+        go(wire.cmdSetBackground(9))
+        go(wire.cmdClear(9))
+        // CLS disables touch on GPU36ATP; caller re-arms after wallpaper.
+    }
+
+    /// CLS / wallpaper / layout reset turns touch off. Reinstall hidden BTN zones.
+    private func armHotzonesLocked() {
+        guard touchUsable else { return }
+        if !wire.goOptional(wire.cmdTouchOff()) {
+            touchUsable = false
+            touchArmed = false
+            return
+        }
+        let gauges = lastSnap.map { gaugeItems($0) } ?? []
+        let holes = PanelLayout.gaugeHoles(max(gauges.count, 1))
+        var activeSlots: [Int] = []
+        if !gauges.isEmpty {
+            for cx in holes {
+                guard let slot = PanelLayout.iconRow(forHoleX: cx),
+                      let rect = PanelLayout.ringHotRect(slot: slot) else { continue }
+                activeSlots.append(slot)
+                _ = wire.goOptional(wire.cmdHotzone(slot + 1, x1: rect.x1, y1: rect.y1, x2: rect.x2, y2: rect.y2))
+            }
+        }
+        let topL = PanelLayout.topLeftHot
+        let topR = PanelLayout.topRightHot
+        let dockL = PanelLayout.dockLeftHot
+        let dockR = PanelLayout.dockRightHot
+        _ = wire.goOptional(wire.cmdHotzone(6, x1: topL.x1, y1: topL.y1, x2: topL.x2, y2: topL.y2))
+        _ = wire.goOptional(wire.cmdHotzone(7, x1: topR.x1, y1: topR.y1, x2: topR.x2, y2: topR.y2))
+        _ = wire.goOptional(wire.cmdHotzone(8, x1: dockL.x1, y1: dockL.y1, x2: dockL.x2, y2: dockL.y2))
+        _ = wire.goOptional(wire.cmdHotzone(9, x1: dockR.x1, y1: dockR.y1, x2: dockR.x2, y2: dockR.y2))
+        if !wire.goOptional(wire.cmdTouchHotzoneMode()) {
+            _ = wire.goOptional(wire.cmdTouchCoordMode())
+        }
+        armedSlots = activeSlots
+        touchArmed = true
     }
 
     private func rgb(_ r: Int, _ g: Int, _ b: Int) -> Int {
@@ -267,10 +295,9 @@ final class SerialPanel {
     /// Glyphs only. SBC matches the flat surface under the text so empty pixels
     /// do not paint a contrasting box over the rings.
     private func text(_ value: String, x: Int, y: Int, color: Int, size: Int, bg: Int) {
-        let clean = value.replacingOccurrences(of: "'", with: "").prefix(24)
-        go("SBC(\(bg));")
-        let op = size <= 12 ? "DS12" : "DS16"
-        go("\(op)(\(x),\(y),'\(clean)',\(color));")
+        let clean = String(value.replacingOccurrences(of: "'", with: "").prefix(24))
+        go(wire.cmdSetBackground(bg))
+        go(wire.cmdText(clean, x: x, y: y, color: color, size: size))
     }
 
     /// Redraw one string only when it changed, clearing just its previous pixels.
@@ -290,7 +317,7 @@ final class SerialPanel {
             if transparent {
                 restoreWallpaper(x: left, y: prev.y, w: max(1, right - left), h: clearH)
             } else {
-                go("BOXF(\(left),\(prev.y),\(right),\(prev.y + clearH - 1),\(prev.bg));")
+                go(wire.cmdFill(left, prev.y, right, prev.y + clearH - 1, prev.bg))
             }
         }
         if !shown.isEmpty {
@@ -321,37 +348,35 @@ final class SerialPanel {
             index += 1
             if index - scroll > chars.count { break }
         }
-        go("BOXF(\(x),\(y),\(x + maxW),\(y + size - 1),\(bg));")
+        go(wire.cmdFill(x, y, x + maxW, y + size - 1, bg))
         text(shown, x: x, y: y, color: color, size: size, bg: bg)
     }
 
     private func draw(_ snap: Snapshot) {
         if inks.isEmpty { prepareInks() }
         if glyphs["bar"] == nil {
-            go("BOXF(0,0,399,34,8);")
-            glyphs["bar"] = Glyph(x: 0, y: 0, w: 400, h: 34, text: "bar", color: 8, bg: 8, size: 16)
+            go(wire.cmdFill(0, 0, PanelLayout.lastX, PanelLayout.topBarHeight, 8))
+            glyphs["bar"] = Glyph(x: 0, y: 0, w: PanelLayout.width, h: PanelLayout.topBarHeight, text: "bar", color: 8, bg: 8, size: 16)
         }
         let hdmi = snap.hdmi ? "HDMI 已接" : "HDMI 未接"
         let hdmiW = width(hdmi, size: 16)
-        let hdmiX = 390 - hdmiW
+        let hdmiX = PanelLayout.hdmiRight - hdmiW
         let host = prefs.style(for: .host) == .off ? "" : snap.host
-        put("host", host, x: 8, y: 8, maxW: 150, color: ink("host", label: false), size: 16, bg: 8)
-        let hostW = host.isEmpty ? 0 : width(fit(host, 150, 16), size: 16)
-        let marqueeX = 8 + hostW + 12
-        let marqueeW = hdmiX - marqueeX - 12
-        marquee(snap.hardwareLine, x: marqueeX, y: 10, maxW: marqueeW, color: ink(snap.hardwareLine, label: false), size: 12, bg: 8)
-        put("hdmi", hdmi, x: hdmiX, y: 8, maxW: hdmiW + 4, color: snap.hdmi ? 5 : ink("hdmi", label: true), size: 16, bg: 8)
+        put("host", host, x: PanelLayout.hostX, y: PanelLayout.hostY, maxW: PanelLayout.hostMaxW, color: ink("host", label: false), size: 16, bg: 8)
+        let hostW = host.isEmpty ? 0 : width(fit(host, PanelLayout.hostMaxW, 16), size: 16)
+        let marqueeX = PanelLayout.hostX + hostW + PanelLayout.marqueeGap
+        let marqueeW = hdmiX - marqueeX - PanelLayout.marqueeGap
+        marquee(snap.hardwareLine, x: marqueeX, y: PanelLayout.marqueeY, maxW: marqueeW, color: ink(snap.hardwareLine, label: false), size: 12, bg: 8)
+        put("hdmi", hdmi, x: hdmiX, y: PanelLayout.hostY, maxW: hdmiW + 4, color: snap.hdmi ? 5 : ink("hdmi", label: true), size: 16, bg: 8)
 
-        let cursor = 168
-        let cy = 88
-        // Match host/draw.go: visual ring radius 32 → caption sits at cy+radius+4.
-        let ringRadius = 32
+        let cursor = PanelLayout.textTop
+        let cy = PanelLayout.ringCY
         let gauges = gaugeItems(snap)
-        let holes = gaugeHoles(gauges.count)
+        let holes = PanelLayout.gaugeHoles(gauges.count)
         for (index, item) in gauges.enumerated() {
             let cx = holes[index]
             // Sheet rows were cropped at ringSlotXs; ICON row must follow the hole, not the metric.
-            guard let iconRow = Self.ringSlotXs.firstIndex(of: cx) else { continue }
+            guard let iconRow = PanelLayout.iconRow(forHoleX: cx) else { continue }
             // Always prefer flashed antialiased ICON rings (pic 7–12). No vector CIRF fallback.
             _ = showRingIcon(key: item.key, row: iconRow, cx: cx, cy: cy, pct: item.pct)
             // Live hub % even if ICON retries later — sheets are arc-only.
@@ -360,17 +385,17 @@ final class SerialPanel {
             // Center caption under the ring (Windows: cx - width(title)/2). Do not left-align
             // into a fixed cx-32 slot — short titles like "CPU" then sit left of the hub.
             let title = item.title
-            let capX = cx - width(title, size: 12) / 2
-            put("cap-\(item.key)", title, x: capX, y: cy + ringRadius + 4, maxW: 48, color: ink(item.key, label: true), size: 12, bg: 9)
+            let capX = cx - width(title, size: PanelLayout.captionSize) / 2
+            put("cap-\(item.key)", title, x: capX, y: PanelLayout.captionY, maxW: PanelLayout.captionMaxW, color: ink(item.key, label: true), size: PanelLayout.captionSize, bg: 9)
         }
 
         let rows = textItems(snap)
-        let font = 16
-        let rowH = 22
-        let labelLane = 64
-        let gap = 8
-        let columns = [(x: 8, w: 188), (x: 208, w: 184)]
-        let maxRows = max(0, (236 - cursor) / rowH)
+        let font = PanelLayout.textFont
+        let rowH = PanelLayout.textRowH
+        let labelLane = PanelLayout.labelLane
+        let gap = PanelLayout.textGap
+        let columns = PanelLayout.textColumns
+        let maxRows = PanelLayout.maxTextRows
         for (index, row) in rows.prefix(maxRows * columns.count).enumerated() {
             let column = columns[index % columns.count]
             let line = index / columns.count
@@ -391,17 +416,6 @@ final class SerialPanel {
         hasher.combine(key)
         let index = 20 + abs(hasher.finalize()) % 12
         return label ? index : 20 + (index + 5) % 12
-    }
-
-    private func gaugeHoles(_ count: Int) -> [Int] {
-        let all = Self.ringSlotXs
-        switch min(max(count, 1), all.count) {
-        case 1: return [all[2]]
-        case 2: return [all[1], all[3]]
-        case 3: return [all[0], all[2], all[4]]
-        case 4: return [all[0], all[1], all[3], all[4]]
-        default: return all
-        }
     }
 
     private func gaugeItems(_ snap: Snapshot) -> [(key: String, title: String, pct: Double, color: Int)] {
@@ -476,14 +490,14 @@ final class SerialPanel {
     /// Cache key includes hole X so a metric that moves after 副屏项目切换 is redrawn.
     private func showRingIcon(key: String, row: Int, cx: Int, cy: Int, pct: Double) -> Bool {
         let clamped = min(100, max(0, pct))
-        var frame = Int((clamped / 100 * Double(Self.ringFrames - 1)).rounded())
-        frame = min(Self.ringFrames - 1, max(0, frame))
+        var frame = Int((clamped / 100 * Double(PanelLayout.ringFrames - 1)).rounded())
+        frame = min(PanelLayout.ringFrames - 1, max(0, frame))
         let cacheKey = "\(key)@\(cx)"
         if rings[cacheKey] == frame { return true }
-        let origin = Self.ringCell / 2
-        let index = row * Self.ringFrames + frame
+        let origin = PanelLayout.ringCell / 2
+        let index = row * PanelLayout.ringFrames + frame
         let pic = 6 + picture
-        if go("ICON(\(cx - origin),\(cy - origin),\(pic),\(Self.ringFrames),\(Self.ringIconRows),\(index));") {
+        if go(wire.cmdIcon(x: cx - origin, y: cy - origin, pic: pic, xs: PanelLayout.ringFrames, ys: PanelLayout.ringIconRows, index: index)) {
             rings[cacheKey] = frame
             glyphs["gv-\(key)"] = nil
             ringIcons = true
@@ -498,8 +512,8 @@ final class SerialPanel {
     /// sits under the ICON blit after BPIC, so the digits never show.
     private func paintRingPercent(key: String, cx: Int, cy: Int, value: String, color: Int) {
         let id = "gv-\(key)"
-        let hubR = 18
-        let ty = cy - 6
+        let hubR = PanelLayout.hubRadius
+        let ty = cy - PanelLayout.hubTextDY
         let tx = cx - width(value, size: 12) / 2
         // bg 8 matches the solid hub disc; color 1 stays readable on every wallpaper.
         let ink = color >= 20 ? color : 1
@@ -507,7 +521,7 @@ final class SerialPanel {
         if let prev = glyphs[id], prev.text == value, prev.color == ink, prev.x == next.x, prev.y == next.y {
             return
         }
-        go("CIRF(\(cx),\(cy),\(hubR),8);")
+        go(wire.cmdCircleFill(cx: cx, cy: cy, radius: hubR, color: 8))
         text(value, x: tx, y: ty, color: ink, size: 12, bg: 8)
         glyphs[id] = next
     }
@@ -517,7 +531,7 @@ final class SerialPanel {
         let ang = -Double.pi / 2 + (Double(step) + 0.5) * (2 * Double.pi / Double(Self.ringSteps))
         let x = Int((Double(cx) + mid * cos(ang)).rounded())
         let y = Int((Double(cy) + mid * sin(ang)).rounded())
-        go("CIRF(\(x),\(y),3,\(color));")
+        go(wire.cmdCircleFill(cx: x, cy: y, radius: 3, color: color))
     }
 
     /// First paint builds the disc once. Later updates only add or erase arc dots, so the ring does not flash.
@@ -530,12 +544,12 @@ final class SerialPanel {
         if clamped >= 1 && steps < 1 { steps = 1 }
         if steps > Self.ringSteps { steps = Self.ringSteps }
         if rings[key] == nil {
-            go("CIRF(\(cx),\(cy),\(radius),11);")
-            if inner > 6 { go("CIRF(\(cx),\(cy),\(inner),8);") }
+            go(wire.cmdCircleFill(cx: cx, cy: cy, radius: radius, color: 11))
+            if inner > 6 { go(wire.cmdCircleFill(cx: cx, cy: cy, radius: inner, color: 8)) }
             if steps > 0 {
                 for n in 0..<steps { ringDot(cx, cy, radius, stroke, n, color) }
             }
-            if inner > 6 { go("CIRF(\(cx),\(cy),\(inner),8);") }
+            if inner > 6 { go(wire.cmdCircleFill(cx: cx, cy: cy, radius: inner, color: 8)) }
             rings[key] = steps
         } else if let prev = rings[key], steps > prev {
             for n in prev..<steps { ringDot(cx, cy, radius, stroke, n, color) }
@@ -547,11 +561,11 @@ final class SerialPanel {
         let id = "gv-\(key)"
         if glyphs[id]?.text != label {
             if let prev = glyphs[id] {
-                go("BOXF(\(prev.x),\(prev.y),\(prev.x + prev.w),\(prev.y + prev.h - 1),8);")
+                go(wire.cmdFill(prev.x, prev.y, prev.x + prev.w, prev.y + prev.h - 1, 8))
             }
             let tx = cx - width(label, size: 12) / 2
-            text(label, x: tx, y: cy - 6, color: 1, size: 12, bg: 8)
-            glyphs[id] = Glyph(x: tx, y: cy - 6, w: width(label, size: 12), h: 12, text: label, color: 1, bg: 8, size: 12)
+            text(label, x: tx, y: cy - PanelLayout.hubTextDY, color: 1, size: 12, bg: 8)
+            glyphs[id] = Glyph(x: tx, y: cy - PanelLayout.hubTextDY, w: width(label, size: 12), h: 12, text: label, color: 1, bg: 8, size: 12)
         }
     }
 

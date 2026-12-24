@@ -16,6 +16,7 @@ final class AppModel: ObservableObject {
     @Published var prefs = ScreenPrefs.load()
     @Published var showItems = false
     @Published var theme = ScreenTheme.palette[0]
+    @Published var lastTouch = ""
 
     let panel = SerialPanel()
     let headless = HeadlessController()
@@ -28,11 +29,17 @@ final class AppModel: ObservableObject {
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
         BLEBattery.shared.start()
+        panel.onTouch = { [weak self] touch in
+            Task { @MainActor in self?.handlePanelTouch(touch) }
+        }
         refreshPorts()
         if port.isEmpty { port = ports.first ?? "" }
         tick()
         timer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.tick() }
+        }
+        if prefs.dynamicBackground {
+            nextTheme = Date().addingTimeInterval(TimeInterval(max(5, prefs.backgroundSeconds)))
         }
         if !port.isEmpty { setDisplay(true) }
     }
@@ -54,6 +61,7 @@ final class AppModel: ObservableObject {
         } else {
             panel.disconnect()
             displayError = ""
+            lastTouch = ""
         }
     }
 
@@ -77,6 +85,65 @@ final class AppModel: ObservableObject {
         fails = panel.fails
         displayError = panel.lastError
         syncWallpaper(force: false)
+        if displayOn && !port.isEmpty {
+            panel.push(snap, prefs: prefs, theme: theme)
+        }
+        if prefs.dynamicBackground, Date() >= nextTheme {
+            stepWallpaper(1)
+        }
+    }
+
+    /// GPU36ATP hotzones: BN 1–5 cycle that ring metric; 6 prev wallpaper;
+    /// 7/9/0 next wallpaper; 8 toggle wallpaper auto-rotate.
+    private func handlePanelTouch(_ touch: PanelTouch) {
+        let bn = touch.hotzone ?? PanelLayout.hotzone(atX: touch.x, y: touch.y, activeSlots: Array(0..<5))
+        lastTouch = "触摸 BN\(bn)"
+        guard displayOn else { return }
+        switch bn {
+        case 1...5:
+            cycleGauge(slot: bn - 1)
+        case 6:
+            stepWallpaper(-1)
+        case 8:
+            setDynamicBackground(!prefs.dynamicBackground)
+            lastTouch = prefs.dynamicBackground ? "壁纸轮换开" : "壁纸轮换关"
+        default:
+            stepWallpaper(1)
+        }
+    }
+
+    private func stepWallpaper(_ delta: Int) {
+        let ids = WallpaperCatalog.all.map(\.id)
+        guard let idx = ids.firstIndex(of: prefs.wallpaper), !ids.isEmpty else { return }
+        let next = (idx + delta + ids.count) % ids.count
+        setWallpaper(ids[next])
+        nextTheme = Date().addingTimeInterval(TimeInterval(max(5, prefs.backgroundSeconds)))
+    }
+
+    private func cycleGauge(slot: Int) {
+        let shown = Metric.allCases.filter { prefs.style(for: $0) == .gauge }.prefix(ScreenPrefs.gaugeLimit).map { $0 }
+        let holes = PanelLayout.gaugeHoles(shown.count)
+        guard slot >= 0, slot < PanelLayout.ringSlotXs.count else { return }
+        let cx = PanelLayout.ringSlotXs[slot]
+        guard let hole = holes.firstIndex(of: cx), hole < shown.count else { return }
+        let current = shown[hole]
+        let pool = Metric.allCases.filter(\.canGauge)
+        guard let start = pool.firstIndex(of: current) else { return }
+        var replacement: Metric?
+        for offset in 1...pool.count {
+            let candidate = pool[(start + offset) % pool.count]
+            if !shown.contains(candidate) {
+                replacement = candidate
+                break
+            }
+        }
+        guard let next = replacement else { return }
+        var updated = prefs
+        updated.mode[current] = .text
+        updated.mode[next] = .gauge
+        prefs = updated
+        prefs.save()
+        lastTouch = "环槽 \(current.title)→\(next.title)"
         if displayOn && !port.isEmpty {
             panel.push(snap, prefs: prefs, theme: theme)
         }
@@ -227,7 +294,9 @@ struct DesktopView: View {
                 Text(model.snap.batteries.isEmpty ? "外设 无" : model.snap.batteries.map { "\($0.kind) \($0.name) \($0.label)" }.joined(separator: "  "))
                     .lineLimit(1)
                 Text(model.displayError.isEmpty
-                     ? (model.displayOn ? "副屏 \(model.frames) 帧 · \(model.headlessDetail)" : "副屏未连接 · \(model.headlessDetail)")
+                     ? (model.displayOn
+                        ? "副屏 \(model.frames) 帧 · \(model.headlessDetail)\(model.lastTouch.isEmpty ? "" : " · \(model.lastTouch)")"
+                        : "副屏未连接 · \(model.headlessDetail)")
                      : model.displayError)
                     .foregroundStyle(.secondary)
             }
