@@ -1,12 +1,12 @@
 # macmini-status-screen
 
-Mars Xu 的 Mac mini 状态副屏项目：主机通过 **USART 串口** 驱动 SmartLCD（约 400×240）显示 CPU / GPU / 内存 / 磁盘 / 网络等指标。
+Mars Xu 的 Mac mini 状态副屏项目：主机通过 **USART 串口** 驱动 400×240 副屏（含 SHMICTRL-36AP-TP / 36aptp 触摸屏）显示 CPU / GPU / 内存 / 磁盘 / 网络等指标。
 
 本仓库同时包含：
 
 | 组件 | 路径 | 说明 |
 | --- | --- | --- |
-| Mac 宿主（Swift） | `macstatus/Sources/`（入口 `MacStatusApp.swift`、串口 `SerialPanel.swift`） | 主用 Mac 端；产出 `MacStatus.app` |
+| Mac 宿主（Swift） | `macstatus/Sources/`（入口 `MacStatusApp.swift`、布局 `PanelLayout.swift`、串口协议 `PanelWire.swift`、绘制 `SerialPanel.swift`） | 主用 Mac 端；产出 `MacStatus.app`。几何按 400×240；协议命令与触摸帧集中在 `PanelWire` |
 | Windows GUI（Rust / egui） | `windows-gui/`（包名 `macstatus-windows`） | 主窗口镜像面板，设定页对齐 Mac |
 | Windows / Linux 引擎（Go） | `host/`（模块 `usartstatus`） | 采集指标并写串口；Windows 下由 GUI 拉起 `usart-status.exe` |
 | 屏端工程 / 闪存包 | `gpu/`、`dist/gpu-upload/` | GpuMaker `.gpu` 与壁纸源 |
@@ -51,7 +51,7 @@ Mars Xu 的 Mac mini 状态副屏项目：主机通过 **USART 串口** 驱动 S
 python screen-preview/rebuild_flash_gpu.py
 ```
 
-串口参数：主机侧一般为 **115200 8N1**。
+串口参数：主机侧一般为 **115200 8N1**。触摸屏需同时接 TX 与 RX。Mac 宿主在 `CLS` 后发送 `TPN(0)`、按画出的环槽布隐藏 `BTN`（宽高小于 255），再 `TPN(2)`；抬笔回传 `[BN:n]`。`BTN`/`TPN(2)` 被拒时改用 `TPN(1)`，回传 `[TP:x,y]`。点环循环该槽指标；顶栏左/右切上一张/下一张壁纸；底栏左开关自动换壁纸。刷屏包以 Windows 端新产出的 `MacStatus.gpu` 为准，本 Mac 宿主改动不另打冲突 `.gpu`。
 
 ---
 
@@ -104,7 +104,7 @@ codesign --force --deep --sign - MacStatus.app
 open "$(pwd)/MacStatus.app"
 ```
 
-启动后应用会枚举 `/dev/cu.usbserial*`、`/dev/cu.usbmodem*`，选中第一个可用口并尝试打开副屏。也可在界面里手动选串口。
+启动后应用会枚举 `/dev/cu.usbserial*`、`/dev/cu.usbmodem*`，选中第一个可用口并尝试打开副屏。也可在界面里手动选串口。面板几何为 **400×240**。绘图仍用 UsartGPU 语句（`STDM` / `PIC` / `ICON` / `DS12`，115200 8N1，应答 `OK`）。`CLS` 后会重布隐藏热区 `BTN` + `TPN(2)`；抬笔回传 `[BN:n]`（失败则 `[TP:x,y]`）。点环槽循环该槽指标；顶栏左/右为上/下一张壁纸；底栏左开关壁纸轮换；底栏右或空白为下一张壁纸。触摸版必须同时接 TX 与 RX。
 
 串口示例：
 

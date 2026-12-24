@@ -113,7 +113,7 @@ struct ScreenPrefs: Equatable {
               let raw = try? JSONDecoder().decode(Stored.self, from: data) else { return ScreenPrefs() }
         var prefs = ScreenPrefs()
         prefs.wallpaper = raw.wallpaper
-        prefs.dynamicBackground = false
+        prefs.dynamicBackground = raw.dynamicBackground
         prefs.backgroundSeconds = raw.backgroundSeconds
         for (key, value) in raw.mode {
             if let metric = Metric(rawValue: key), let style = ShowAs(rawValue: value) {
@@ -127,7 +127,7 @@ struct ScreenPrefs: Equatable {
         let raw = Stored(
             mode: Dictionary(uniqueKeysWithValues: mode.map { ($0.key.rawValue, $0.value.rawValue) }),
             wallpaper: wallpaper,
-            dynamicBackground: false,
+            dynamicBackground: dynamicBackground,
             backgroundSeconds: backgroundSeconds
         )
         if let data = try? JSONEncoder().encode(raw) {

@@ -30,8 +30,8 @@ enum WallpaperMaker {
     static func make(url: URL, id: String) -> WallpaperJob? {
         guard let image = NSImage(contentsOf: url),
               let cg = cgImage(image) else { return nil }
-        let width = 400
-        let height = 240
+        let width = PanelLayout.width
+        let height = PanelLayout.height
         let bytesPerRow = width * 4
         guard let ctx = CGContext(
             data: nil,
